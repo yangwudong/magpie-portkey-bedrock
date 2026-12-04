@@ -8,7 +8,9 @@ import type { OAuthLoginCallbacks } from "@earendil-works/pi-ai";
 // courier header that streamSimple strips before calling the SDK.
 export const BASE_URL_ENV = "PORTKEY_BASE_URL";
 export const PROVIDER_ENV = "PORTKEY_PROVIDER";
-export const BASE_URL_HEADER = "x-portkey-account-base-url";
+// The prefix of this plugin's own courier headers, refused in config JSON.
+export const ACCOUNT_HEADER_PREFIX = "x-portkey-account-";
+export const BASE_URL_HEADER = `${ACCOUNT_HEADER_PREFIX}base-url`;
 const FAR_FUTURE = 4_102_444_800_000; // 2100-01-01: no refresh is ever due.
 
 // A login form's answers: what magpie's sign-in dialog asked, one field at a time.
@@ -102,22 +104,47 @@ const FINISH_HOLD_MS = 1_000;
 const DEFAULT_BASE_URL = "https://api.portkey.ai/v1";
 const PROVIDER_EXAMPLE = "@your-bedrock-provider";
 
-export async function portkeyLoginForm(callbacks: OAuthLoginCallbacks): Promise<PortkeyAccountForm> {
+// The gateway's base URL as the SDK takes it: http(s), a host, and Portkey's
+// /v1 route, without a trailing slash (the SDK appends /model/… to it).
+export function normalizeBaseUrl(value: string): string {
+  const url = value.trim().replace(/\/+$/, "");
+  let parsed: URL | undefined;
+  try { parsed = new URL(url); } catch {}
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(`The base URL must be an http:// or https:// address, not ${value}`);
+  }
+  if (!/\/v1$/.test(url)) {
+    throw new Error(`The base URL must end in /v1, Portkey's gateway route (for example https://api.portkey.ai/v1), not ${value}`);
+  }
+  return url;
+}
+
+export interface LoginOptions {
+  /** How long the login stays in flight after its last answer (see above). */
+  finishHoldMs?: number;
+}
+
+export async function portkeyLoginForm(callbacks: OAuthLoginCallbacks, options: LoginOptions = {}): Promise<PortkeyAccountForm> {
   const ask = async (message: string, placeholder: string) =>
     (await callbacks.onPrompt({ message, placeholder })).trim();
 
-  const baseUrl = (await ask("Portkey gateway base URL", DEFAULT_BASE_URL)) || DEFAULT_BASE_URL;
+  const baseUrl = normalizeBaseUrl((await ask("Portkey gateway base URL", DEFAULT_BASE_URL)) || DEFAULT_BASE_URL);
   const provider = await ask("Portkey provider slug (x-portkey-provider)", PROVIDER_EXAMPLE);
-  const apiKey = await ask("Portkey API key", "pk-…");
-  if (!apiKey) throw new Error("A Portkey API key is required");
   if (!provider) {
     throw new Error("A provider slug is required: your Bedrock provider's slug in Portkey's Model Catalog, written @your-bedrock-provider");
   }
-  if (!/^https?:\/\/\S+$/i.test(baseUrl)) throw new Error(`The base URL must start with http:// or https://, not ${baseUrl}`);
+  // A plain name (bedrock) is no saved provider: it asks for inline AWS
+  // credentials, which this plugin never sends, and a saved-only
+  // organization refuses it outright.
+  if (!/^@[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(provider)) {
+    throw new Error(`The provider slug is a Model Catalog slug, written with its @ (for example @your-bedrock-provider), not ${provider}`);
+  }
+  const apiKey = await ask("Portkey API key", "pk-…");
+  if (!apiKey) throw new Error("A Portkey API key is required");
   const derived = keyName(apiKey);
   const name = (await ask("Account name (optional, leave empty to use part of the key)", derived)) || derived;
 
   callbacks.onProgress?.("Saving the Portkey account…");
-  await new Promise((resolve) => setTimeout(resolve, FINISH_HOLD_MS));
+  await new Promise((resolve) => setTimeout(resolve, options.finishHoldMs ?? FINISH_HOLD_MS));
   return { baseUrl, provider, apiKey, name };
 }

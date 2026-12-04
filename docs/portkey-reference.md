@@ -50,6 +50,8 @@ Headers sent on every request:
 | `x-portkey-config` | a saved config's id, only when `configId` is set | `configId` |
 | `x-portkey-debug` | `false` | the `log` switch |
 
+A header pi passes as `null` suppresses the default of that name (`x-portkey-config`, `x-portkey-debug`); the key headers are the account's own and are never suppressed. The model list also sends `x-portkey-fetch-integrated-models: true` (see [The model list](#the-model-list)).
+
 ## Facts, and where each comes from
 
 "Documented" means Portkey's documentation says it. "Source" means it was
@@ -62,6 +64,7 @@ it and nobody has confirmed it against the managed gateway on this route.
 - Portkey converts a provider's `Authorization: Bearer` into whatever the upstream expects. **Documented** — same page, "Provider Slug + Auth".
 - A provider slug is `@provider-slug` for one in the Model Catalog, or a plain name such as `bedrock` for direct credentials. **Documented** — same page, "AI Provider" and "Custom Host".
 - The sign-in form asks for the slug with no default, its hint the Model Catalog form `@your-bedrock-provider`. Until 2.6.2 an empty answer meant `aws-bedrock`. **Source**: no Portkey provider is called that; the open-source gateway names Bedrock `bedrock` (`globals.ts`, `BEDROCK = 'bedrock'`), and the documentation uses `bedrock` throughout.
+- Since 2.7.0 the form takes only an `@slug`. A plain name asks for inline AWS credentials, which this provider never sends, and an organization blocking inline providers refuses it (`inline_provider_blocked`). The base URL must be `http(s)` and end in `/v1`, Portkey's gateway route, since the SDK appends `/model/…` to it.
 
 ### Logging
 
@@ -93,13 +96,14 @@ decided it.
 ### Request timeouts
 
 - `x-portkey-request-timeout` (milliseconds) ends a request that runs long, and Portkey then answers `408`. **Documented** — `product/ai-gateway/request-timeouts`.
-- For a streaming request it is not triggered once at least one chunk has arrived. **Documented** — same page, "Caveats". This provider's own `timeoutMs` is a limit on the whole request instead; the two are not the same thing.
+- For a streaming request it is not triggered once at least one chunk has arrived. **Documented** — same page, "Caveats". This provider's own `timeoutMs`, since 2.7.0, bounds silence: the wait for the reply, then each gap between stream events, as the OpenAI and Anthropic SDKs time a request. Before 2.7.0 it bounded the whole request, which cut off long answers that were still streaming; and a value of `-1` or `Infinity` hung, as the deadline was built outside the error handling. A value that is no positive number of milliseconds up to 2147483647 (`setTimeout`'s limit) is now an error before anything is sent.
 
 ### The model list
 
 - `GET /v1/models` answers in one of two modes. With an `@provider-slug` in `x-portkey-provider` (or a config with `provider`/`targets`), it proxies the provider's own list. Without one, it returns the workspace's Model Catalog. **Documented** — `api-reference/inference-api/models/models`.
 - AWS Bedrock is among the providers whose list it can proxy. **Documented** — same page, "Supported Providers".
-- `x-portkey-fetch-integrated-models: true` returns the Model Catalog's models even when a provider is given. **Documented** — same page. Not used here; it only matters once a request reaches the routing layer.
+- `x-portkey-fetch-integrated-models: true` returns the Model Catalog's models even when a provider is given. **Documented** — same page. Used since 2.7.0: the proxied Bedrock list needs the AWS principal behind the route to be allowed `bedrock:ListFoundationModels`, which it often is not, while the integrated list is what the provider allows in Portkey. It answers `{"object":"list","total":…,"data":[{"id":"@{provider}/{model id}","slug":"{model id}","canonical_slug":"{model id without :0}","object":"model"}]}`; the model id is read from `slug`. **Observed**, December 2026, 29 entries for one provider.
+- The integrated list includes models no chat can run (`cohere.rerank-v3-5:0` in the one observed); rerankers, embedders, image, video and speech models are dropped. **Observed**.
 - The route requires a key with the `models.list` or `completions.write` scope. **Documented** on the models page; the help page `help-center/you-do-not-have-enough-permissions` says `completions.write` or `virtual_keys.list`.
 - What the managed gateway answered, in November 2026, for a real key: `HTTP 403` with the body `{"status":"failure","message":"Portkey Error: Forbidden!. Error Code: 033","error":{"message":"Portkey Error: Forbidden!. Error Code: 033","code":"033"}}`, and no `x-portkey-trace-id` header. **Observed once**; the meaning of `033` is **unverified**: no documentation defines it, and `portkey.ai/error-library/033` does not exist. By its shape it is Portkey's own refusal, made before the request reached a provider.
 
@@ -330,6 +334,23 @@ catchable by checking first.
     minute; the requests compared turned out to come from three versions.
     Line the observations up against what was installed when, before
     explaining them.
+
+12. **Kept a Bedrock signature's last fragment only, and when fixed, joined
+    each fragment twice.** The SDK sends signature fragments as separate
+    deltas, and each delta's metadata under two names, `amazonBedrock` and
+    `bedrock`, with the same value. Reading both doubled the signature. A
+    unit test with one fragment could not tell; one with two did.
+
+13. **Sent a budget-thinking Claude (Haiku 4.5) its whole output limit as
+    the answer's, beside a 16K thinking budget.** The SDK adds the budget on
+    top, so every thinking request asked for 80K of a 64K model, and Bedrock
+    refused it. The mock tests answered whatever was asked; a live run
+    found it. pi's own Bedrock adapter fits the budget inside the limit,
+    and so does this one now.
+
+14. **Put a cache point after Nova's tool results.** Nova refuses one there
+    (`extraneous key [cachePoint] is not permitted`), ending every tool loop
+    at its second round. Again found live, not in tests.
 
 The pattern: a statement about behaviour from reading code is a hypothesis,
 and so is a number remembered rather than looked up. Where it matters, run

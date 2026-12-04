@@ -1,5 +1,6 @@
 // Portkey Bedrock: AWS Bedrock through a Portkey gateway, as a pi provider.
 // Each module holds one concern; this file only registers the provider.
+import { readFileSync } from "node:fs";
 import type { Api } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { formToCredentials, portkeyLoginForm } from "./src/account.ts";
@@ -7,15 +8,16 @@ import { loadConfig, readMagpieOptions } from "./src/config.ts";
 import { discoverGatewayModels, toProviderModels } from "./src/models.ts";
 import { createPortkeyStream } from "./src/stream.ts";
 
-export { accountFormOf, keyName, type PortkeyAccountForm } from "./src/account.ts";
+export { accountFormOf, keyName, normalizeBaseUrl, type PortkeyAccountForm } from "./src/account.ts";
 export { CONFIG_PATH, DEFAULT_SWITCHES, MAGPIE_PLUGINS_PATH, defaultConfigPath, loadConfig, readConfig, readMagpieOptions, type PortkeyConfig } from "./src/config.ts";
-export { discoverGatewayModels, toProviderModels, type GatewayModelContext } from "./src/models.ts";
+export { discoverGatewayModels, discoveredModelDefaults, isChatModel, toProviderModels, type GatewayModelContext } from "./src/models.ts";
 export { createPortkeyStream } from "./src/stream.ts";
 
 const PROVIDER_ID = "portkey-bedrock";
 const API_ID = "portkey-bedrock-ai-sdk" as Api;
-// This package's own name, as its entry in magpie's plugins.json is titled.
-const PACKAGE_NAME = "@jack-yang/magpie-portkey-bedrock";
+// This package's own name, as its entry in magpie's plugins.json is titled,
+// read from package.json, so the two cannot drift.
+const PACKAGE_NAME = (JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { name: string }).name;
 
 // Every request goes to its own account's gateway, so the provider has no
 // endpoint of its own. pi still wants one to register with; this one is never

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { BASE_URL_ENV, BASE_URL_HEADER, PROVIDER_ENV } from "./account.ts";
+import { ACCOUNT_HEADER_PREFIX, BASE_URL_ENV, BASE_URL_HEADER, PROVIDER_ENV } from "./account.ts";
 import { formatError } from "./errors.ts";
 
 // The package root: models.json ships there, and earlier versions kept the
@@ -39,6 +39,8 @@ export interface ModelConfig {
     cacheRead?: number;
     cacheWrite?: number;
   };
+  /** Listed in the config file rather than the built-in catalog: kept whatever the gateway lists. */
+  fromConfig?: boolean;
 }
 
 export interface PortkeyConfig {
@@ -134,7 +136,8 @@ function readModels(value: unknown, configPath: string): ModelConfig[] {
   });
 }
 
-const THINKING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
+// "off" may be mapped (to null, where a model cannot stop thinking).
+const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const COST_FIELDS = new Set(["input", "output", "cacheRead", "cacheWrite"]);
 const MODEL_FIELDS = new Set(["id", "name", "reasoning", "thinkingLevelMap", "input", "contextWindow", "maxTokens", "cost"]);
 
@@ -161,7 +164,7 @@ function checkModelFields(model: Record<string, unknown>, where: string): void {
     if (!cost || typeof cost !== "object" || Array.isArray(cost)) fail("cost must be an object");
     for (const [key, price] of Object.entries(cost as object)) {
       if (!COST_FIELDS.has(key)) fail(`unknown cost field ${key} (known: ${[...COST_FIELDS].join(", ")})`);
-      if (typeof price !== "number" || !(price >= 0)) fail(`cost.${key} must be a price of 0 or more (USD per million tokens)`);
+      if (typeof price !== "number" || !Number.isFinite(price) || price < 0) fail(`cost.${key} must be a price of 0 or more (USD per million tokens)`);
     }
   }
   if (model.thinkingLevelMap !== undefined) {
@@ -170,6 +173,10 @@ function checkModelFields(model: Record<string, unknown>, where: string): void {
     for (const [level, mapped] of Object.entries(map as object)) {
       if (!THINKING_LEVELS.has(level)) fail(`thinkingLevelMap.${level} is not a thinking level (${[...THINKING_LEVELS].join(", ")})`);
       if (mapped !== null && typeof mapped !== "string") fail(`thinkingLevelMap.${level} must be a level name or null`);
+      // "none" is an effort a model takes for off.
+      if (typeof mapped === "string" && !THINKING_LEVELS.has(mapped.toLowerCase()) && mapped.toLowerCase() !== "none") {
+        fail(`thinkingLevelMap.${level} maps to ${mapped}, which is not a thinking level (${[...THINKING_LEVELS].join(", ")}, or none)`);
+      }
     }
   }
 }
@@ -185,12 +192,35 @@ function readHeaders(value: unknown, configPath: string): Record<string, string>
     if (/(authorization|api[-_]?key|token|secret|cookie|virtual[-_]?key)/i.test(key)) {
       throw new Error(`${configPath}: secret header ${key} must stay in magpie's sign-in, not in config JSON`);
     }
+    // Header names are case-insensitive, and so is this: a header of the
+    // same name in another case would reach the request beside the account's
+    // own, and route it elsewhere.
+    const lower = key.toLowerCase();
+    if (lower.startsWith(ACCOUNT_HEADER_PREFIX)) {
+      throw new Error(`${configPath}: header ${key} is this plugin's own account routing, set by each account's sign-in, not in config JSON`);
+    }
+    if (lower === "x-portkey-provider") {
+      throw new Error(`${configPath}: header ${key} is each account's provider slug, set by its sign-in, not in config JSON`);
+    }
     if (typeof headerValue !== "string") {
       throw new Error(`${configPath}: headers.${key} must be a string`);
     }
     headers[key] = headerValue;
   }
   return headers;
+}
+
+// What the config file may hold at its top level. Other names are not an
+// error — the file is the user's, and earlier versions' baseUrl and provider
+// are still ignored — but one that is a switch's or a field's name in
+// another case or spelling is likely a slip, and is named in the log.
+const CONFIG_FIELDS = ["configId", "headers", "models", ...Object.keys(SWITCHES)];
+function likelyTypos(raw: Record<string, unknown>): string[] {
+  const squash = (name: string) => name.toLowerCase().replace(/[-_\s]/g, "").replace(/s$/, "");
+  const known = new Map(CONFIG_FIELDS.map((name) => [squash(name), name]));
+  return Object.keys(raw)
+    .filter((name) => !CONFIG_FIELDS.includes(name) && known.has(squash(name)))
+    .map((name) => `${name} (did you mean ${known.get(squash(name))}?)`);
 }
 
 function readJsonFile(path: string): unknown {
@@ -222,9 +252,11 @@ export function readConfig(
   }
 
   const raw = value as Record<string, unknown>;
-  for (const forbidden of ["apiKey", "api_key", "anthropicApiKey", "authToken", "virtualKey"]) {
-    if (forbidden in raw) {
-      throw new Error(`${where}: ${forbidden} is a secret and must stay in magpie's sign-in, not in config JSON`);
+  // Secrets, in any case or spelling (apiKey, API_KEY, api-key…), AWS's own
+  // among them.
+  for (const name of Object.keys(raw)) {
+    if (/^((anthropic|aws)[-_]?)?(api[-_]?key|auth[-_]?token|virtual[-_]?key|secret[-_]?access[-_]?key|access[-_]?key[-_]?id|session[-_]?token|credentials?)$/i.test(name)) {
+      throw new Error(`${where}: ${name} is a secret and must stay in magpie's sign-in, not in config JSON`);
     }
   }
   if (raw.configId !== undefined && typeof raw.configId !== "string") {
@@ -236,6 +268,11 @@ export function readConfig(
   const switches: Switches = { ...DEFAULT_SWITCHES, ...readSwitches(raw, where, false), ...over };
 
   const headers = readHeaders(raw.headers, where);
+  // configId is the one way to set x-portkey-config; a header of that name
+  // beside it would send two.
+  if (raw.configId && Object.keys(headers).some((key) => key.toLowerCase() === "x-portkey-config")) {
+    throw new Error(`${where}: configId and a x-portkey-config header both set the config; keep one`);
+  }
   // Routing is per account: each signed-in account's base URL and provider
   // slug come from its sign-in form, carried in the credential's env, and pi
   // resolves these `$VAR` templates from it on every request.
@@ -249,7 +286,7 @@ export function readConfig(
   // An empty list adds nothing; the catalog alone must be non-empty.
   const extra = raw.models === undefined || (Array.isArray(raw.models) && raw.models.length === 0)
     ? []
-    : readModels(raw.models, where);
+    : readModels(raw.models, where).map((model) => ({ ...model, fromConfig: true }));
   const ids = new Set(extra.map((model) => model.id));
   return { headers, models: [...catalog.filter((model) => !ids.has(model.id)), ...extra], ...switches };
 }
@@ -304,7 +341,13 @@ function gitPackage(spec: string, pluginsDir: string): string | undefined {
 // npm or git spec, by the folder for a path. magpie stores the spec alone
 // (Entry: spec, off, options); where it loads from is worked out from it.
 function specIsMine(spec: string, name: string, folder: string, pluginsDir: string): boolean {
-  if (specIsPath(spec)) return resolve(spec.replace(/^file:\/\//, "")) === resolve(folder);
+  if (specIsPath(spec)) {
+    let path = spec;
+    if (spec.startsWith("file://")) {
+      try { path = fileURLToPath(spec); } catch { return false; }
+    }
+    return resolve(path) === resolve(folder);
+  }
   if (specIsGit(spec)) return gitPackage(spec, pluginsDir) === name;
   return specPackage(spec) === name;
 }
@@ -352,7 +395,12 @@ export function loadConfig(
   over: SomeSwitches = {},
 ): PortkeyConfig {
   try {
-    return readConfig(configPath, modelsPath, over);
+    const config = readConfig(configPath, modelsPath, over);
+    if (configPath && existsSync(configPath)) {
+      const typos = likelyTypos(readJsonFile(configPath) as Record<string, unknown>);
+      if (typos.length) log(`portkey-bedrock: ${configPath}: ignored ${typos.join(", ")}`);
+    }
+    return config;
   } catch (error) {
     log(`portkey-bedrock: ignoring ${configPath}, using the built-in catalog only: ${formatError(error)}`);
     return readConfig(null, modelsPath, over);

@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeContext, type Api, type Context, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import plugin, { accountFormOf, CONFIG_PATH, createPortkeyStream, DEFAULT_SWITCHES, defaultConfigPath, discoverGatewayModels, keyName, loadConfig, MAGPIE_PLUGINS_PATH, readConfig, readMagpieOptions, toProviderModels, type PortkeyConfig } from "../index.ts";
+import plugin, { accountFormOf, CONFIG_PATH, createPortkeyStream, DEFAULT_SWITCHES, defaultConfigPath, discoverGatewayModels, isChatModel, keyName, loadConfig, MAGPIE_PLUGINS_PATH, readConfig, readMagpieOptions, toProviderModels, type PortkeyConfig } from "../index.ts";
+import { portkeyLoginForm } from "../src/account.ts";
+import { formatError } from "../src/errors.ts";
 import { end, textEvents, usage, wireResponse, type WireEvent } from "./wire.ts";
 
 // The catalog with no shared settings, as a fresh install has: never the
@@ -30,9 +32,9 @@ const context: Context = {
 // base-URL courier among the request headers.
 const accountGateway = { "x-portkey-account-base-url": "https://portkey.example/v1" };
 
-async function ask(events = textEvents(), ctx = context, extra: SimpleStreamOptions = {}) {
+async function ask(events = textEvents(), ctx = context, extra: SimpleStreamOptions = {}, target: Model<Api> = model) {
   const captured: { url?: string; init?: RequestInit; body?: any; response?: any; raw: unknown[] } = { raw: [] };
-  const stream = createPortkeyStream({ "x-portkey-provider": "@aws-test", "x-portkey-config": "test-config" })(model, normalizeContext(ctx), {
+  const stream = createPortkeyStream({ "x-portkey-provider": "@aws-test", "x-portkey-config": "test-config" })(target, normalizeContext(ctx), {
     apiKey: "test-key", reasoning: "max", temperature: 0.2, headers: accountGateway,
     fetch: async (url, init) => {
       captured.url = String(url); captured.init = init; captured.body = JSON.parse(init?.body as string);
@@ -118,7 +120,8 @@ test("Nova-style redactedContent reasoning survives streaming and replay", async
   assert.deepEqual(message.content, [
     { type: "thinking", thinking: "", thinkingSignature: "cGFydA==Mg==", redacted: true },
   ]);
-  const replay = await ask(textEvents(), { ...context, messages: [...context.messages, { ...message, model: "amazon.nova-2-lite-v1:0" }, { role: "user", content: "Continue", timestamp: 1 }] });
+  const nova: Model<Api> = { ...model, id: "amazon.nova-2-lite-v1:0", thinkingLevelMap: undefined };
+  const replay = await ask(textEvents(), { ...context, messages: [...context.messages, { ...message, model: nova.id }, { role: "user", content: "Continue", timestamp: 1 }] }, {}, nova);
   assert.equal(replay.message.stopReason, "stop", replay.message.errorMessage ?? "");
   const reasoning = replay.captured.body.messages.find((m: any) => m.role === "assistant").content;
   // Non-Anthropic models replay redacted reasoning as Converse's native
@@ -172,9 +175,18 @@ test("tool calls, text/image tool results and user images round-trip", async () 
     ] });
     assert.equal(replay.message.stopReason, "stop", replay.message.errorMessage ?? "");
     assert.ok(replay.captured.body.messages[0].content.some((c: any) => c.image?.format === "png"));
-    const result = replay.captured.body.messages.at(-1).content.find((c: any) => c.toolResult)?.toolResult;
-    assert.ok(result.content.some((c: any) => c.image?.format === "png"));
+    const turn = replay.captured.body.messages.at(-1).content;
+    const result = turn.find((c: any) => c.toolResult)?.toolResult;
     assert.ok(result.content.some((c: any) => c.text.includes("result")));
+    // Claude takes no image in an error result: it follows the result in the
+    // same turn, captioned. A result that is no error keeps its image.
+    assert.equal(result.content.some((c: any) => c.image?.format === "png"), !isError);
+    if (isError) {
+      assert.match(result.content[0].text, /^Error: result/);
+      const after = turn.slice(turn.findIndex((c: any) => c.toolResult) + 1);
+      assert.match(after[0].text, /error result of tool call call_1 \(lookup\)/);
+      assert.equal(after[1].image?.format, "png");
+    }
   }
 });
 
@@ -417,20 +429,22 @@ test("a timeout is reported as one, not as a user abort", async () => {
     });
   } });
   assert.equal(result.message.stopReason, "error");
-  assert.match(result.message.errorMessage!, /timed out after 20 ms/);
+  assert.match(result.message.errorMessage!, /timed out: nothing came for 20 ms/);
 });
 
 test("bare ids take per-family defaults", () => {
   const temp = mkdtempSync(join(tmpdir(), "portkey-bare-"));
   try {
     const path = join(temp, "config.json");
-    writeFileSync(path, JSON.stringify({ models: ["us.anthropic.claude-x-1", "meta.llama-x-1"] }));
+    writeFileSync(path, JSON.stringify({ models: ["us.anthropic.claude-opus-6-1", "meta.llama-x-1"] }));
     const config = readConfig(path, MODELS);
     const models: any[] = toProviderModels(config.models, config.headers);
-    const claude = models.find((m) => m.id === "us.anthropic.claude-x-1");
+    const claude = models.find((m) => m.id === "us.anthropic.claude-opus-6-1");
     const llama = models.find((m) => m.id === "meta.llama-x-1");
     assert.equal(claude.contextWindow, 1_000_000);
     assert.equal(claude.reasoning, true);
+    // A Claude this catalog does not know yet still has xhigh and max.
+    assert.deepEqual(claude.thinkingLevelMap, { xhigh: "xhigh", max: "max", off: null });
     assert.equal(llama.reasoning, false);
     assert.deepEqual(llama.input, ["text"]);
     assert.equal(llama.maxTokens, 8192);
@@ -454,7 +468,6 @@ test("aborting a request terminates as aborted", async () => {
 
 test("missing key, malformed tool JSON, truncated stream and provider errors fail", async () => {
   assert.equal((await ask([], context, { apiKey: undefined })).message.stopReason, "error");
-  assert.equal((await ask(toolEvents('{"q":'))).message.stopReason, "error");
   assert.equal((await ask(textEvents().slice(0, 3))).message.stopReason, "error");
   const failed = await ask([["validationException", { message: "context_length_exceeded" }]]);
   assert.equal(failed.message.stopReason, "error");
@@ -474,10 +487,10 @@ test("rejects secrets embedded in the config", () => {
   } finally { rmSync(temp, { recursive: true }); }  let registered: any;
   plugin({ registerProvider: (id: string, options: unknown) => { registered = { id, options }; } } as any);
   assert.equal(registered.id, "portkey-bedrock");
-  assert.equal(registered.options.models.length, 15);
+  assert.equal(registered.options.models.length, noSettings().models.length);
   // The catalog ends with the non-Anthropic extras; check a known entry's shape.
   const nova = registered.options.models.find((m: any) => m.id === "amazon.nova-pro-v1:0");
-  assert.equal(nova.maxTokens, 6400);
+  assert.equal(nova.maxTokens, 10_000);
   assert.deepEqual(nova.input, ["text", "image"]);
   assert.equal(typeof registered.options.refreshModels, "function");
   // The provider has no gateway of its own: its registered endpoint resolves
@@ -515,46 +528,60 @@ test("model discovery merges gateway models with the catalog", async () => {
   let sent: { url: string; init: RequestInit } | undefined;
   const send = async (url: any, init: any) => {
     sent = { url: String(url), init };
+    // Portkey's integrated list, as it answers: @provider/id, the bare id as slug.
     return new Response(JSON.stringify({
+      object: "list",
       data: [
-        { id: "us.anthropic.claude-sonnet-5-5", name: "ignored, catalog wins" },
+        { id: "@aws-test/us.anthropic.claude-sonnet-5-5", slug: "us.anthropic.claude-sonnet-5-5", object: "model" },
         { id: "vendor.custom-model-v1:0", name: "Custom Model" },
         "vendor.string-model-v1:0",
-        { id: "us.anthropic.claude-future-9-9" },
-        { id: "amazon.nova-pro-v2:0" },
+        { id: "@aws-test/us.anthropic.claude-opus-9-9", slug: "us.anthropic.claude-opus-9-9" },
+        { id: "@aws-test/us.anthropic.claude-3-7-sonnet-20250219-v1:0", slug: "us.anthropic.claude-3-7-sonnet-20250219-v1:0" },
+        { id: "@aws-test/us.amazon.nova-2-pro-v1:0", slug: "us.amazon.nova-2-pro-v1:0" },
+        // No chat model, so not offered.
+        { id: "@aws-test/cohere.rerank-v3-5:0", slug: "cohere.rerank-v3-5:0" },
+        { id: "@aws-test/amazon.titan-embed-text-v2:0", slug: "amazon.titan-embed-text-v2:0" },
       ],
     }), { status: 200 });
   };
   const merged = await discoverGatewayModels(config, discoveryContext() as any, send as any);
 
-  const known = merged.find((m: any) => m.id === "us.anthropic.claude-sonnet-5-5")! as any;
-  assert.equal(known.name, "Claude Sonnet 5.5");
-  assert.equal(known.contextWindow, 1_000_000);
+  // The list is the picker, in its order; catalog entries keep their metadata.
+  assert.deepEqual(merged.map((m: any) => m.id), [
+    "us.anthropic.claude-sonnet-5-5", "vendor.custom-model-v1:0", "vendor.string-model-v1:0",
+    "us.anthropic.claude-opus-9-9", "us.anthropic.claude-3-7-sonnet-20250219-v1:0", "us.amazon.nova-2-pro-v1:0",
+  ]);
+  const known = merged[0] as any;
+  assert.equal(known.name, "Claude Sonnet 5.5 (US)");
+  assert.equal(known.cost.input, 2.2);
 
-  const custom = merged.find((m: any) => m.id === "vendor.custom-model-v1:0")! as any;
+  const custom = merged[1] as any;
   assert.equal(custom.name, "Custom Model");
   assert.equal(custom.reasoning, false);
   assert.deepEqual(custom.input, ["text"]);
-  assert.equal(custom.contextWindow, 200_000);
+  assert.equal(custom.contextWindow, 128_000);
   assert.equal(custom.maxTokens, 8192);
 
-  // Anthropic/Nova ids discovered beyond the catalog get their family's defaults.
-  const family = merged.find((m: any) => m.id === "us.anthropic.claude-future-9-9")! as any;
-  assert.equal(family.reasoning, true);
-  assert.deepEqual(family.input, ["text", "image"]);
-  assert.equal(family.contextWindow, 1_000_000);
-  assert.equal(family.maxTokens, 64_000);
-  const nova = merged.find((m: any) => m.id === "amazon.nova-pro-v2:0")! as any;
+  // Claude and Nova ids beyond the catalog get their family's defaults, by version.
+  const future = merged[3] as any;
+  assert.equal(future.reasoning, true);
+  assert.deepEqual(future.input, ["text", "image"]);
+  assert.equal(future.contextWindow, 1_000_000);
+  assert.equal(future.maxTokens, 128_000);
+  assert.deepEqual(future.thinkingLevelMap, { xhigh: "xhigh", max: "max", off: null });
+  const old = merged[4] as any;
+  assert.equal(old.contextWindow, 200_000);
+  assert.equal(old.reasoning, true);
+  assert.equal(old.thinkingLevelMap, undefined);
+  const nova = merged[5] as any;
+  assert.equal(nova.reasoning, true);
   assert.equal(nova.contextWindow, 1_000_000);
 
-  const stringModel = merged.find((m: any) => m.id === "vendor.string-model-v1:0")!;
-  assert.ok(String(stringModel.name).startsWith("vendor.string-model"));
-
-  assert.equal(merged.length, config.models.length + 4);
   assert.equal(sent!.url, "https://portkey.example/v1/models");
   const headers = new Headers(sent!.init.headers);
   assert.equal(headers.get("x-portkey-api-key"), "pk-test");
   assert.equal(headers.get("authorization"), "Bearer pk-test");
+  assert.equal(headers.get("x-portkey-fetch-integrated-models"), "true");
   // The account's own route; the base-URL courier never reaches the gateway.
   assert.equal(headers.get("x-portkey-provider"), "@aws-test");
   assert.equal(headers.get("x-portkey-account-base-url"), null);
@@ -621,7 +648,8 @@ test("a refused model list keeps the catalog and says why", async () => {
     assert.doesNotMatch(message, /123456789012/);
   }
   // An empty or unreadable list is not a refusal, but still leaves a trace.
-  assert.match(await refused(new Response(JSON.stringify({ data: [] }), { status: 200 })), /gateway listed no models|Portkey answered HTTP 200/);
+  assert.match(await refused(new Response(JSON.stringify({ data: [] }), { status: 200 })), /provider listed no models/);
+  assert.match(await refused(new Response(JSON.stringify({ data: [{ slug: "cohere.rerank-v3-5:0" }] }), { status: 200 })), /allows no chat model/);
   assert.match(await refused(new Response("<html>502</html>", { status: 200 })), /HTTP 200/);
   // The organization's policy refusing the list keeps the catalog too, and
   // does not claim chat is fine: the same policy refuses chat.
@@ -844,8 +872,7 @@ test("registered refreshModels lists models through the gateway", async () => {
   globalThis.fetch = (async () => new Response(JSON.stringify({ data: ["vendor.live-model-v1:0"] }), { status: 200 })) as any;
   try {
     const merged = await registered.refreshModels(discoveryContext() as any);
-    assert.equal(merged.length, noSettings().models.length + 1);
-    assert.ok(merged.some((m: any) => m.id === "vendor.live-model-v1:0"));
+    assert.deepEqual(merged.map((m: any) => m.id), ["vendor.live-model-v1:0"]);
   } finally {
     globalThis.fetch = original;
   }
@@ -978,7 +1005,8 @@ test("template headers resolve against the account env and are never sent unreso
 test("cache points follow the model family and cache retention", async () => {
   const capture = async (extra: SimpleStreamOptions = {}, id = model.id, switches: Partial<Pick<PortkeyConfig, "cacheTtl1h">> = {}) => {
     const captured: any = {};
-    const custom = { ...model, id };
+    // Nova 1 and Llama do not think; only Claude keeps the test model's thinking.
+    const custom = /anthropic\./.test(id) ? { ...model, id } : { ...model, id, reasoning: false, thinkingLevelMap: undefined };
     const stream = createPortkeyStream({}, { ...DEFAULT_SWITCHES, ...switches })(custom, normalizeContext(context), {
       apiKey: "k", headers: accountGateway,
       fetch: async (_url, init) => { captured.body = JSON.parse(init!.body as string); return wireResponse(textEvents()); },
@@ -1127,4 +1155,334 @@ test("magpie's plugin options sit over the config file, which sits over the defa
     writeFileSync(configPath, "{ not json");
     assert.deepEqual(switches(load()), { log: false, retry: 1, cacheTtl1h: false });
   } finally { rmSync(temp, { recursive: true }); }
+});
+
+// ---- regressions: one test per issue fixed in 2.7.0 ---------------------------------
+
+// A request body and the messages pi saw, for a transcript and a model.
+async function sent(messages: Context["messages"], target: Model<Api> = model, extra: SimpleStreamOptions = {}, events = textEvents()) {
+  const { captured, message, seen } = await ask(events, { ...context, messages }, extra, target);
+  return { body: captured.body, message, seen };
+}
+const own = { api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: 1 };
+
+test("B2: an aborted or failed turn is not replayed, and the conversation goes on", async () => {
+  for (const stopReason of ["aborted", "error"] as const) {
+    const { body, message } = await sent([
+      { role: "user", content: "Hello", timestamp: 0 },
+      { ...own, role: "assistant", stopReason, content: [{ type: "toolCall", id: "call_half", name: "lookup", arguments: {} }] },
+      { role: "user", content: "Again", timestamp: 2 },
+    ]);
+    assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
+    // One user turn: Converse takes no two in a row.
+    assert.deepEqual(body.messages.map((m: any) => m.role), ["user"]);
+    assert.ok(!JSON.stringify(body).includes("call_half"));
+  }
+});
+
+test("B2: a tool call left without a result is given an error result", async () => {
+  const { body, message } = await sent([
+    { role: "user", content: "Hello", timestamp: 0 },
+    { ...own, role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "call_lost", name: "lookup", arguments: {} }] },
+    { role: "user", content: "Never mind", timestamp: 2 },
+  ]);
+  assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
+  const result = body.messages[2].content.find((c: any) => c.toolResult)?.toolResult;
+  assert.equal(result.toolUseId, "call_lost");
+});
+
+test("B2: tool call ids Bedrock refuses are made ones it takes, consistently", async () => {
+  const long = `toolu_${"x".repeat(70)}|fc_item.1`;
+  const { body, message } = await sent([
+    { role: "user", content: "Hello", timestamp: 0 },
+    { ...own, role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: long, name: "lookup", arguments: {} }] },
+    { role: "toolResult", toolCallId: long, toolName: "lookup", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+  ]);
+  assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
+  const use = body.messages[1].content.find((c: any) => c.toolUse).toolUse.toolUseId;
+  const result = body.messages[2].content.find((c: any) => c.toolResult).toolResult.toolUseId;
+  assert.match(use, /^[a-zA-Z0-9_-]{1,64}$/);
+  assert.equal(use, result);
+  // An id Bedrock takes as it is stays as it is.
+  const plain = await sent([
+    { role: "user", content: "Hello", timestamp: 0 },
+    { ...own, role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tooluse_ok-1", name: "lookup", arguments: {} }] },
+    { role: "toolResult", toolCallId: "tooluse_ok-1", toolName: "lookup", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+  ]);
+  assert.equal(plain.body.messages[1].content.find((c: any) => c.toolUse).toolUse.toolUseId, "tooluse_ok-1");
+});
+
+test("B3: an unusable timeout is an error at once, not a hang", async () => {
+  for (const timeoutMs of [-1, 0, Number.POSITIVE_INFINITY, Number.NaN, 2 ** 31]) {
+    let called = false;
+    const result = await ask(textEvents(), context, { timeoutMs, fetch: async () => { called = true; return wireResponse(); } });
+    assert.equal(result.message.stopReason, "error", String(timeoutMs));
+    assert.match(result.message.errorMessage!, /timeoutMs must be a positive number/);
+    assert.equal(called, false);
+  }
+});
+
+test("R6: the timeout bounds silence, not a long answer that keeps streaming", async () => {
+  const { frame } = await import("./wire.ts");
+  const bytes = Buffer.concat(textEvents("slow but steady").map(frame));
+  const result = await ask(textEvents(), context, { timeoutMs: 40, fetch: async () => new Response(new ReadableStream({
+    async start(controller) {
+      // 120 ms in all, never 40 ms without a byte.
+      for (let i = 0; i < bytes.length; i += Math.ceil(bytes.length / 6)) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        controller.enqueue(bytes.subarray(i, i + Math.ceil(bytes.length / 6)));
+      }
+      controller.close();
+    },
+  }), { headers: { "content-type": "application/vnd.amazon.eventstream" } }) });
+  assert.equal(result.message.stopReason, "stop", result.message.errorMessage ?? "");
+  assert.deepEqual(result.message.content, [{ type: "text", text: "slow but steady" }]);
+});
+
+test("B4: one-hour cache writes are counted apart, and reasoning only when reported", async () => {
+  const events: WireEvent[] = [...textEvents().slice(0, -1), ["metadata", { usage: {
+    ...usage, cacheWriteInputTokens: 5, cacheDetails: [{ ttl: "1h", inputTokens: 4 }, { ttl: "5m", inputTokens: 1 }],
+  } }]];
+  const { message } = await ask(events);
+  assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
+  assert.equal(message.usage.cacheWrite, 5);
+  assert.equal(message.usage.cacheWrite1h, 4);
+  assert.equal(message.usage.reasoning, undefined);
+  const plain = await ask();
+  assert.equal(plain.message.usage.cacheWrite1h, undefined);
+});
+
+test("B5: an explicit off is off, as no level is", async () => {
+  const haiku: Model<Api> = { ...model, id: "us.anthropic.claude-haiku-4-5-20251001-v1:0", thinkingLevelMap: undefined };
+  for (const reasoning of [undefined, "off"] as const) {
+    const { body } = await sent(context.messages, haiku, { reasoning: reasoning as any });
+    assert.equal(body.additionalModelRequestFields?.thinking?.type ?? "disabled", "disabled", String(reasoning));
+    // Not thinking, a temperature goes through.
+    assert.equal(body.inferenceConfig.temperature, 0.2, String(reasoning));
+  }
+  // A model that never thinks is sent no reasoning at all.
+  const nova: Model<Api> = { ...model, id: "amazon.nova-pro-v1:0", reasoning: false, thinkingLevelMap: undefined };
+  const { body } = await sent(context.messages, nova, { reasoning: "high" });
+  assert.equal(body.additionalModelRequestFields?.reasoningConfig, undefined);
+  assert.equal(body.inferenceConfig.temperature, 0.2);
+});
+
+test("B6: an explicit short cache stays short with the hour switch on", async () => {
+  const captured: any = {};
+  const stream = createPortkeyStream({}, { ...DEFAULT_SWITCHES, cacheTtl1h: true })(model, normalizeContext(context), {
+    apiKey: "k", headers: accountGateway, cacheRetention: "short",
+    fetch: async (_url, init) => { captured.body = JSON.parse(init!.body as string); return wireResponse(); },
+  });
+  await stream.result();
+  assert.deepEqual(captured.body.system.at(-1), { cachePoint: { type: "default" } });
+});
+
+test("B7: a budget refusal or an empty list keeps the catalog and says so", async () => {
+  const config = noSettings();
+  const logged: string[] = [];
+  const kept = await discoverGatewayModels(config, discoveryContext() as any, async () => new Response(JSON.stringify({ error: { message: "Budget exhausted" } }), { status: 412 }), (m) => logged.push(m));
+  assert.equal(kept.length, config.models.length);
+  assert.match(logged[0], /budget/i);
+  assert.doesNotMatch(logged[0], /HTTP 200/);
+});
+
+test("B8: account routing headers and secrets in config.json are refused in any case, and slips are named", () => {
+  const temp = mkdtempSync(join(tmpdir(), "portkey-b8-"));
+  try {
+    const path = join(temp, "config.json");
+    for (const headers of [{ "X-Portkey-Account-Base-Url": "https://elsewhere.example/v1" }, { "X-PORTKEY-PROVIDER": "@other" }]) {
+      writeFileSync(path, JSON.stringify({ headers }));
+      assert.throws(() => readConfig(path, MODELS), /account|sign-in/);
+    }
+    for (const name of ["API_KEY", "Api-Key", "awsSecretAccessKey", "aws_access_key_id", "sessionToken"]) {
+      writeFileSync(path, JSON.stringify({ [name]: "x" }));
+      assert.throws(() => readConfig(path, MODELS), /is a secret/, name);
+    }
+    writeFileSync(path, JSON.stringify({ configId: "a", headers: { "X-Portkey-Config": "b" } }));
+    assert.throws(() => readConfig(path, MODELS), /keep one/);
+    writeFileSync(path, JSON.stringify({ models: [{ id: "x", cost: { input: Number.MAX_VALUE * 10 } }] }).replace("null", "1e999"));
+    assert.throws(() => readConfig(path, MODELS), /price/);
+    writeFileSync(path, JSON.stringify({ models: [{ id: "x", thinkingLevelMap: { high: "hgih" } }] }));
+    assert.throws(() => readConfig(path, MODELS), /not a thinking level/);
+    writeFileSync(path, JSON.stringify({ Retry: 1, cache_ttl_1h: true }));
+    const logged: string[] = [];
+    loadConfig(path, MODELS, (m) => logged.push(m));
+    assert.match(logged.join("\n"), /Retry \(did you mean retry\?\)/);
+    assert.match(logged.join("\n"), /cache_ttl_1h \(did you mean cacheTtl1h\?\)/);
+  } finally { rmSync(temp, { recursive: true }); }
+});
+
+test("R1: a signature sent in fragments is joined", async () => {
+  const { message } = await ask([
+    ["messageStart", { role: "assistant" }],
+    ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { text: "Hmm" } } }],
+    ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { signature: "part-1/" } } }],
+    ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { signature: "part-2" } } }],
+    ["contentBlockStop", { contentBlockIndex: 0 }], ...end(),
+  ]);
+  assert.deepEqual(message.content, [{ type: "thinking", thinking: "Hmm", thinkingSignature: "part-1/part-2" }]);
+});
+
+test("R2: cut-off tool arguments keep the answer and go back to the model as an error", async () => {
+  const { message } = await ask(toolEvents('{"q":'));
+  assert.equal(message.stopReason, "toolUse", message.errorMessage ?? "");
+  const [call] = message.content as any[];
+  assert.equal(call.type, "toolCall");
+  assert.deepEqual(call.arguments, {});
+  assert.ok(call.argumentsError);
+});
+
+test("R4: error bodies are short and keep the AWS account out", () => {
+  const html = `<html><body>${"Bad gateway. ".repeat(400)}</body></html>`;
+  const error = Object.assign(new Error("Bad Gateway"), { statusCode: 502, responseBody: html });
+  const shown = formatError(error);
+  assert.ok(shown.length < 700, String(shown.length));
+  assert.match(shown, /more characters/);
+  const arn = Object.assign(new Error("User: arn:aws:sts::123456789012:assumed-role/portkey/x is not authorized to perform: bedrock:InvokeModel on resource: arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-8"), { statusCode: 403 });
+  assert.doesNotMatch(formatError(arn), /123456789012/);
+  assert.match(formatError(arn), /arn:aws:sts::<account>:assumed-role/);
+});
+
+test("R3: the provider slug is a Model Catalog slug, with its @; the base URL is the gateway's /v1", async () => {
+  const answers = (...values: string[]) => ({ onPrompt: async () => values.shift() ?? "", onAuth: () => {}, onProgress: () => {} }) as any;
+  await assert.rejects(portkeyLoginForm(answers("", "bedrock", "pk-x"), { finishHoldMs: 0 }), /written with its @/);
+  await assert.rejects(portkeyLoginForm(answers("https://gw.example", "@b", "pk-x"), { finishHoldMs: 0 }), /must end in \/v1/);
+  await assert.rejects(portkeyLoginForm(answers("ftp://gw.example/v1", "@b", "pk-x"), { finishHoldMs: 0 }), /http:\/\/ or https:\/\//);
+  const form = await portkeyLoginForm(answers("https://gw.example/v1/", "@b", "pk-abcdefghij", ""), { finishHoldMs: 0 });
+  assert.equal(form.baseUrl, "https://gw.example/v1");
+});
+
+test("R5: Claude ids old and new take their family's defaults", () => {
+  const [old, sonnet46, opus47, haiku55, opus55] = toProviderModels([
+    { id: "us.anthropic.claude-3-7-sonnet-20250219-v1:0" }, { id: "us.anthropic.claude-sonnet-4-6" }, { id: "us.anthropic.claude-opus-4-7" },
+    { id: "us.anthropic.claude-haiku-5-7" }, { id: "global.anthropic.claude-opus-5-10" },
+  ], {}) as any[];
+  assert.equal(old.contextWindow, 200_000);
+  assert.equal(old.thinkingLevelMap, undefined);
+  assert.deepEqual(sonnet46.thinkingLevelMap, { max: "max" });
+  assert.deepEqual(opus47.thinkingLevelMap, { xhigh: "xhigh", max: "max" });
+  // Haiku can stop thinking; Opus 5.5 and later cannot.
+  assert.deepEqual(haiku55.thinkingLevelMap, { xhigh: "xhigh", max: "max" });
+  assert.deepEqual(opus55.thinkingLevelMap, { xhigh: "xhigh", max: "max", off: null });
+  assert.equal(opus55.contextWindow, 1_000_000);
+});
+
+test("R6: retry-after values that are no number are no wait; a failed connection is tried again", async () => {
+  let tries = 0;
+  const started = Date.now();
+  const result = await ask(textEvents(), context, { fetch: async () => {
+    tries++;
+    if (tries === 1) return new Response("busy", { status: 503, headers: { "retry-after": "Infinity", "retry-after-ms": " " } });
+    if (tries === 2) throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+    return wireResponse();
+  } });
+  assert.equal(result.message.stopReason, "stop", result.message.errorMessage ?? "");
+  assert.equal(tries, 3);
+  assert.ok(Date.now() - started < 10_000);
+});
+
+test("R7: a null header suppresses a default one; text-only models get no images; failed image results stay failed", async () => {
+  const captured: any = {};
+  const stream = createPortkeyStream({ "x-portkey-config": "cfg", "x-portkey-provider": "@aws-test" }, { ...DEFAULT_SWITCHES, log: true })(model, normalizeContext(context), {
+    apiKey: "k", headers: { ...accountGateway, "x-portkey-config": null, "x-portkey-debug": null, "x-portkey-api-key": null } as any,
+    fetch: async (_url, init) => { captured.headers = new Headers(init!.headers); return wireResponse(); },
+  });
+  await stream.result();
+  assert.equal(captured.headers.get("x-portkey-config"), null);
+  assert.equal(captured.headers.get("x-portkey-debug"), null);
+  assert.equal(captured.headers.get("x-portkey-api-key"), "k");
+  assert.equal(captured.headers.get("x-portkey-provider"), "@aws-test");
+
+  const image = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
+  const llama: Model<Api> = { ...model, id: "meta.llama3-3-70b-instruct-v1:0", reasoning: false, input: ["text"], thinkingLevelMap: undefined };
+  const { body } = await sent([{ role: "user", content: [{ type: "text", text: "See" }, image], timestamp: 0 }], llama);
+  assert.ok(!JSON.stringify(body).includes("iVBORw0KGgo="));
+});
+
+test("#20: another model's turn is context: its signatures are dropped, its thinking becomes text", async () => {
+  const turn = { ...own, role: "assistant" as const, stopReason: "stop" as const, content: [
+    { type: "thinking" as const, thinking: "Earlier plan", thinkingSignature: "sig-other" },
+    { type: "thinking" as const, thinking: "", thinkingSignature: "opaque", redacted: true },
+    { type: "text" as const, text: "Answer" },
+  ] };
+  const messages = (from: Partial<typeof own>) => [
+    { role: "user" as const, content: "Hello", timestamp: 0 }, { ...turn, ...from }, { role: "user" as const, content: "More", timestamp: 2 },
+  ];
+  const other = await sent(messages({ model: "us.anthropic.claude-sonnet-5-5" }));
+  const replayed = other.body.messages[1].content;
+  assert.ok(!JSON.stringify(replayed).includes("sig-other"));
+  assert.ok(!JSON.stringify(replayed).includes("opaque"));
+  assert.ok(replayed.some((c: any) => c.text?.includes("Earlier plan")));
+  const elsewhere = await sent(messages({ provider: "anthropic", model: model.id }));
+  assert.ok(!JSON.stringify(elsewhere.body.messages[1].content).includes("sig-other"));
+  // The model's own turn keeps its signatures.
+  const mine = await sent(messages({}));
+  assert.equal(mine.body.messages[1].content[0].reasoningContent.reasoningText.signature, "sig-other");
+});
+
+test("O1/O2: response id and the raw stop reason; no start before a refused request", async () => {
+  const { message } = await ask(textEvents());
+  assert.equal(message.rawStopReason, "end_turn");
+  const refused = await ask(textEvents(), context, { fetch: async () => new Response(JSON.stringify({ error: { message: "Invalid API key" } }), { status: 401 }) });
+  assert.equal(refused.message.stopReason, "error");
+  assert.deepEqual(refused.seen.map((e) => e.type), ["error"]);
+});
+
+test("which models can hold a conversation", () => {
+  for (const id of ["us.anthropic.claude-opus-5-5", "us.amazon.nova-2-lite-v1:0", "us.meta.llama4-scout-17b-instruct-v1:0", "us.openai.gpt-6.1-terra", "us.writer.palmyra-x5-v1:0", "deepseek.r1-v1:0"]) {
+    assert.ok(isChatModel(id), id);
+  }
+  for (const id of ["cohere.rerank-v3-5:0", "amazon.titan-embed-text-v2:0", "cohere.embed-v4:0", "stability.sd3-5-large-v1:0", "amazon.nova-canvas-v1:0", "amazon.nova-reel-v1:1", "amazon.nova-sonic-v1:0", "twelvelabs.marengo-embed-2-7-v1:0"]) {
+    assert.ok(!isChatModel(id), id);
+  }
+});
+
+test("models from the config file are kept, whatever the provider lists", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "portkey-from-file-"));
+  try {
+    const path = join(temp, "config.json");
+    writeFileSync(path, JSON.stringify({ models: [{ id: "vendor.hidden-model-v1:0", name: "Hidden" }] }));
+    const config = readConfig(path, MODELS);
+    const merged = await discoverGatewayModels(config, discoveryContext() as any, async () => new Response(JSON.stringify({ data: [{ slug: "us.anthropic.claude-opus-5-5" }] }), { status: 200 }));
+    assert.deepEqual(merged.map((m: any) => m.id), ["us.anthropic.claude-opus-5-5", "vendor.hidden-model-v1:0"]);
+  } finally { rmSync(temp, { recursive: true }); }
+});
+
+test("#21: a Claude that thinks by budget fits the budget inside its output limit", async () => {
+  const haiku: Model<Api> = { ...model, id: "us.anthropic.claude-haiku-4-5-20251001-v1:0", thinkingLevelMap: undefined, maxTokens: 64_000 };
+  for (const reasoning of ["high", "max"] as const) {
+    const { body } = await sent(context.messages, haiku, { reasoning });
+    assert.equal(body.additionalModelRequestFields.thinking.budget_tokens, 16_384, reasoning);
+    assert.ok(body.inferenceConfig.maxTokens <= 64_000, String(body.inferenceConfig.maxTokens));
+    assert.equal(body.inferenceConfig.temperature, undefined);
+  }
+  // A caller's own limit is the answer's; the budget comes on top, within the model's.
+  const capped = await sent(context.messages, haiku, { reasoning: "low", maxTokens: 4000 });
+  assert.equal(capped.body.additionalModelRequestFields.thinking.budget_tokens, 2048);
+  assert.equal(capped.body.inferenceConfig.maxTokens, 6048);
+});
+
+test("#22: Nova takes no cache point right after tool results; Claude still does", async () => {
+  const nova: Model<Api> = { ...model, id: "us.amazon.nova-pro-v1:0", reasoning: false, thinkingLevelMap: undefined };
+  const loop = (target: Model<Api>) => [
+    { role: "user" as const, content: "Hello", timestamp: 0 },
+    { ...own, model: target.id, role: "assistant" as const, stopReason: "toolUse" as const, content: [{ type: "toolCall" as const, id: "call_1", name: "lookup", arguments: {} }] },
+    { role: "toolResult" as const, toolCallId: "call_1", toolName: "lookup", content: [{ type: "text" as const, text: "ok" }], isError: false, timestamp: 2 },
+  ];
+  const novaBody = (await sent(loop(nova), nova)).body;
+  assert.ok(!novaBody.messages.at(-1).content.some((c: any) => c.cachePoint));
+  assert.deepEqual(novaBody.system.at(-1), { cachePoint: { type: "default" } });
+  const claudeBody = (await sent(loop(model))).body;
+  assert.ok(claudeBody.messages.at(-1).content.some((c: any) => c.cachePoint));
+});
+
+test("a model that reasons on its own is sent no reasoning, nor off", async () => {
+  const palmyra: Model<Api> = { ...model, id: "us.writer.palmyra-x5-v1:0", thinkingLevelMap: undefined, input: ["text"] };
+  for (const reasoning of [undefined, "high"] as const) {
+    const { body } = await sent(context.messages, palmyra, { reasoning });
+    assert.equal(body.additionalModelRequestFields?.reasoningConfig, undefined);
+  }
+  const gpt: Model<Api> = { ...model, id: "us.openai.gpt-6.1-terra", thinkingLevelMap: { xhigh: "xhigh" } };
+  const { body } = await sent(context.messages, gpt, { reasoning: "high" });
+  assert.deepEqual(body.additionalModelRequestFields.reasoning, { effort: "high" });
 });

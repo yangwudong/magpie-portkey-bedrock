@@ -32,6 +32,8 @@ Portkey 的文档由 Mintlify 发布，有机器可读的版本，比抓网页�
 | `x-portkey-config` | 保存好的配置的 id，只在设了 `configId` 时 | `configId` |
 | `x-portkey-debug` | `false` | `log` 开关 |
 
+pi 传为 `null` 的请求头会抑制同名的默认头（`x-portkey-config`、`x-portkey-debug`）；key 头是账号自己的，不会被抑制。模型列表请求另外带 `x-portkey-fetch-integrated-models: true`（见[模型列表](#模型列表)）。
+
 ## 事实，以及各自的出处
 
 “文档”指 Portkey 官方文档写了。“源码”指是从开源网关里读到的。“未验证”指本 provider 依赖它，但还没有人在托管网关的这条路由上确认过。
@@ -42,6 +44,7 @@ Portkey 的文档由 Mintlify 发布，有机器可读的版本，比抓网页�
 - Portkey 会把给 provider 的 `Authorization: Bearer` 转成上游要的形式。**文档**：同一页 "Provider Slug + Auth"。
 - Model Catalog 里的 provider，slug 是 `@provider-slug`；直接给凭证的，是 `bedrock` 这样的普通名字。**文档**：同一页 "AI Provider" 和 "Custom Host"。
 - 登录表单问 slug 时没有默认值，提示是 Model Catalog 的写法 `@your-bedrock-provider`。2.6.2 以前留空即 `aws-bedrock`。**源码**：没有叫这个名字的 Portkey provider；开源网关里 Bedrock 叫 `bedrock`（`globals.ts`，`BEDROCK = 'bedrock'`），文档里也一律写 `bedrock`。
+- 2.7.0 起表单只接受 `@slug`。普通名字会要求内联的 AWS 凭证，而本 provider 从不发送凭证；禁止内联 provider 的组织也会拒绝它（`inline_provider_blocked`）。网关地址必须是 `http(s)` 且以 `/v1`（Portkey 的网关路由）结尾，因为 SDK 会在后面接上 `/model/…`。
 
 ### 日志
 
@@ -71,13 +74,15 @@ Portkey 网关可以重试，但本 provider 不让它来做：本 provider 自�
 ### 请求超时
 
 - `x-portkey-request-timeout`（毫秒）会终止超时的请求，Portkey 随后返回 `408`。**文档**：`product/ai-gateway/request-timeouts`。
-- 对流式请求，只要已经收到至少一个 chunk，就不会触发。**文档**：同一页 "Caveats"。本 provider 自己的 `timeoutMs` 是对整个请求的限制，两者不是一回事。
+- 对流式请求，只要已经收到至少一个 chunk，就不会触发。**文档**：同一页 "Caveats"。
+- 本 provider 自己的 `timeoutMs` 从 2.7.0 起限制的是静默时间：等回复的时间，以及之后两次流事件之间的间隔，与 OpenAI 和 Anthropic SDK 的计时方式一样。2.7.0 以前它限制的是整个请求，会截断仍在输出的长回答；`-1` 或 `Infinity` 还会让请求挂住，因为截止时间是在错误处理之外建的。现在不是正的毫秒数（上限 2147483647，`setTimeout` 的上限）的值会在发送前直接报错。
 
 ### 模型列表
 
 - `GET /v1/models` 有两种模式。`x-portkey-provider` 里带 `@provider-slug`（或带 `provider`/`targets` 的配置）时，它代理 provider 自己的列表；不带时，返回 workspace 的 Model Catalog。**文档**：`api-reference/inference-api/models/models`。
 - AWS Bedrock 在它能代理的 provider 之列。**文档**：同一页 "Supported Providers"。
-- `x-portkey-fetch-integrated-models: true` 让它在给了 provider 的情况下仍返回 Model Catalog 的模型。**文档**：同一页。本 provider 没用；它只在请求到达路由层之后才有意义。
+- `x-portkey-fetch-integrated-models: true` 让它在给了 provider 的情况下仍返回 Model Catalog 的模型。**文档**：同一页。2.7.0 起使用它：代理来的 Bedrock 列表要求路由背后的 AWS 主体有 `bedrock:ListFoundationModels` 权限，而往往没有；integrated 列表则是该 provider 在 Portkey 里允许的模型。它的回答是 `{"object":"list","total":…,"data":[{"id":"@{provider}/{模型 id}","slug":"{模型 id}","canonical_slug":"{去掉 :0 的模型 id}","object":"model"}]}`，模型 id 取自 `slug`。**实测**：2026 年 12 月，一个 provider 返回 29 条。
+- integrated 列表里有没法对话的模型（实测的那次里有 `cohere.rerank-v3-5:0`）；rerank、embedding、图像、视频和语音模型都会被去掉。**实测**。
 - 这条路由要求 key 有 `models.list` 或 `completions.write` 权限。**文档**：models 页；帮助页 `help-center/you-do-not-have-enough-permissions` 的说法是 `completions.write` 或 `virtual_keys.list`。
 - 2026 年 11 月用一个真实 key 得到的实际响应：`HTTP 403`，响应体是 `{"status":"failure","message":"Portkey Error: Forbidden!. Error Code: 033","error":{"message":"Portkey Error: Forbidden!. Error Code: 033","code":"033"}}`，没有 `x-portkey-trace-id` 头。**实测一次**。`033` 的含义**未验证**：文档里没有定义，`portkey.ai/error-library/033` 不存在。从形状看是 Portkey 自己的拒绝，发生在请求到达 provider 之前。
 
@@ -190,5 +195,11 @@ magpie 在 `plugins.json` 里按插件被添加时的 spec 保存它，别的什
 10. **查找本插件的 Options 时，拿整个 spec 和包名比较（2.6.0、2.6.1）。** magpie 保存 spec 时带着 `@latest`，所以 Options 里存的东西从来没有生效。测试里 spec 是自己写的、不带版本，所以都通过了；是读了用户真实的 `plugins.json` 才发现。测试另一个程序写出的东西，就得按那个程序的写法来写。
 
 11. **把 Logs 页的变化当成了版本之间的变化。** 同一个版本、同一分钟里，有的请求有记录、有的没有；拿来比较的请求后来发现分属三个版本。先把观察和“当时装的是哪个版本”对齐，再去解释。
+
+12. **Bedrock 的签名只保留了最后一段，修的时候又把每段拼了两遍。** SDK 把签名分成多个 delta 发送，每个 delta 的元数据又在 `amazonBedrock` 和 `bedrock` 两个名字下各放一份、值相同。两个都读，签名就翻倍了。只有一段的单元测试看不出来，两段的才看得出。
+
+13. **给按预算思考的 Claude（Haiku 4.5）发了整个输出上限作为回答的上限，旁边再加 16K 的思考预算。** SDK 会把预算加在上面，于是每个带思考的请求都在 64K 的模型上要了 80K，Bedrock 一律拒绝。模拟测试是要什么答什么；是真实网关测试发现的。pi 自带的 Bedrock 适配器把预算放进上限之内，现在本 provider 也这样做。
+
+14. **在 Nova 的工具结果后面放了缓存检查点。** Nova 在那里不接受（`extraneous key [cachePoint] is not permitted`），每个工具循环到第二轮就断了。同样是真实测试发现的，不是单元测试。
 
 规律是：靠读代码得出的关于行为的结论，只是假设；凭记忆想起的数字也一样。在要紧的地方，去跑一遍——对着真实宿主，或者用测试里没有的输入——或者去查，又或者就说不知道。

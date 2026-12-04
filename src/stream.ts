@@ -6,6 +6,7 @@ import {
   createAssistantMessageEventStream,
   getCurrentSystemPrompt,
   getCurrentTools,
+  parseToolCallArguments,
   ToolCallArgumentsStream,
   type Api,
   type AssistantMessage,
@@ -20,7 +21,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { BASE_URL_ENV, BASE_URL_HEADER, resolveTemplateHeaders } from "./account.ts";
 import { DEFAULT_SWITCHES, type PortkeyConfig } from "./config.ts";
-import { bedrockReasoningOptions, cachePointFor, convertMessages, convertTools, mapReasoning } from "./convert.ts";
+import { bedrockReasoning, cachePointFor, convertMessages, convertTools } from "./convert.ts";
 import { finishErrorMessage, formatError, requestRefusal } from "./errors.ts";
 
 interface StreamBlockState {
@@ -72,15 +73,22 @@ function retryable(status: number): boolean {
 // for is a minute or more, or would take the waiting past a minute in all:
 // the account is not coming back soon, and magpie should hear of it now.
 const RETRY_WAIT_CAP_MS = 60_000;
-function retryWait(response: Response, attempt: number, waited: number): number | null {
-  const ms = response.headers.get("retry-after-ms");
-  const after = response.headers.get("retry-after");
+// A header's number, or nothing: blank, "Infinity" and the like are no wait.
+function headerNumber(value: string | null | undefined): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  const number = Number(text);
+  return Number.isFinite(number) ? number : undefined;
+}
+function retryWait(response: Response | undefined, attempt: number, waited: number): number | null {
+  const ms = headerNumber(response?.headers.get("retry-after-ms"));
+  const after = response?.headers.get("retry-after")?.trim();
   let asked: number | undefined;
-  if (ms && !Number.isNaN(Number(ms))) asked = Number(ms);
+  if (ms !== undefined) asked = ms;
   else if (after) {
-    const seconds = Number(after);
-    asked = Number.isNaN(seconds) ? Date.parse(after) - Date.now() : seconds * 1000;
-    if (Number.isNaN(asked)) asked = undefined;
+    const seconds = headerNumber(after);
+    const date = seconds === undefined ? Date.parse(after) : Number.NaN;
+    asked = seconds !== undefined ? seconds * 1000 : Number.isNaN(date) ? undefined : date - Date.now();
   }
   const wait = asked !== undefined ? Math.max(0, asked) : 1000 * 2 ** attempt;
   if (wait >= RETRY_WAIT_CAP_MS || waited + wait > RETRY_WAIT_CAP_MS) return null;
@@ -100,20 +108,36 @@ async function sendWithRetries(
 ): Promise<Response> {
   let waited = 0;
   for (let attempt = 0; ; attempt++) {
-    const response = await send();
+    let response: Response;
+    try {
+      response = await send();
+    } catch (error) {
+      // A connection that failed before any reply (reset, DNS, TLS) may
+      // pass on the next try; an abort, a timeout or the last try may not.
+      if (signal?.aborted || attempt >= retries || (error as Error)?.name === "AbortError" || (error as Error)?.name === "TimeoutError") throw error;
+      const wait = retryWait(undefined, attempt, waited);
+      if (wait === null) throw error;
+      waited += wait;
+      await sleep(wait, signal);
+      continue;
+    }
     if (response.ok || attempt >= retries || !retryable(response.status)) return response;
     const wait = retryWait(response, attempt, waited);
     if (wait === null) return response;
     // The failed reply is let go before waiting; its body is not read.
     await response.body?.cancel().catch(() => {});
     waited += wait;
-    await new Promise<void>((resolve, reject) => {
-      if (signal?.aborted) return reject(signal.reason);
-      const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, wait);
-      const stop = () => { clearTimeout(timer); reject(signal!.reason); };
-      signal?.addEventListener("abort", stop, { once: true });
-    });
+    await sleep(wait, signal);
   }
+}
+
+function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, ms);
+    const stop = () => { clearTimeout(timer); reject(signal!.reason); };
+    signal?.addEventListener("abort", stop, { once: true });
+  });
 }
 
 // Header lookup that tolerates case differences between the layer that set
@@ -154,19 +178,37 @@ function updateUsage(output: AssistantMessage, usage: LanguageModelUsage, model:
 
   output.usage.input = input;
   output.usage.output = usage.outputTokens ?? 0;
+  // Only a breakdown the provider gave: Bedrock often reports none.
+  const reasoning = usage.outputTokenDetails.reasoningTokens;
+  if (reasoning != null) output.usage.reasoning = reasoning;
+  else delete output.usage.reasoning;
   output.usage.cacheRead = cacheRead;
   output.usage.cacheWrite = cacheWrite;
+  // Claude's one-hour cache writes cost twice the input price, against
+  // 1.25× for five-minute ones; pi prices them apart when told how many.
+  // Bedrock reports them in cacheDetails, by TTL, as pi's own Bedrock
+  // adapter reads them.
+  const details = (usage.raw as { cacheDetails?: Array<{ ttl?: unknown; inputTokens?: unknown }> } | undefined)?.cacheDetails;
+  const hour = Array.isArray(details)
+    ? details.reduce((total, detail) => total + (detail?.ttl === "1h" && typeof detail.inputTokens === "number" ? detail.inputTokens : 0), 0)
+    : 0;
+  if (hour > 0) output.usage.cacheWrite1h = Math.min(hour, cacheWrite);
+  else delete output.usage.cacheWrite1h;
   output.usage.totalTokens = input + output.usage.output + cacheRead + cacheWrite;
   calculateCost(model, output.usage);
 }
 
 function applyReasoningMetadata(block: ThinkingContent, metadata: unknown): void {
   if (!metadata || typeof metadata !== "object") return;
+  // The SDK sends the same metadata under both names; one is read.
   for (const key of ["amazonBedrock", "bedrock"]) {
     const entry = (metadata as Record<string, unknown>)[key];
     if (!entry || typeof entry !== "object") continue;
     const { signature, redactedData, redactedContent } = entry as Record<string, unknown>;
-    if (typeof signature === "string" && signature) block.thinkingSignature = signature;
+    // A reasoning signature comes as signature deltas, one fragment each, to
+    // be joined (as pi's own Bedrock adapter joins them); redacted reasoning
+    // comes whole.
+    if (typeof signature === "string" && signature) block.thinkingSignature = (block.redacted ? "" : block.thinkingSignature ?? "") + signature;
     // redactedData is Anthropic's redactedReasoning; redactedContent is the
     // Nova-style opaque reasoning the SDK accumulates and emits at block end.
     if (typeof redactedData === "string" && redactedData) {
@@ -177,15 +219,19 @@ function applyReasoningMetadata(block: ThinkingContent, metadata: unknown): void
       block.thinkingSignature = redactedContent;
       block.redacted = true;
     }
+    break;
   }
 }
 
-function parseToolInput(input: unknown): ToolCall["arguments"] {
-  const parsed: unknown = typeof input === "string" ? JSON.parse(input) : input;
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    return parsed as ToolCall["arguments"];
-  }
-  throw new Error("Portkey returned tool arguments that are not a JSON object");
+// A finished call's arguments. Text that is no JSON object (cut off by the
+// length limit, or malformed) is the model's mistake, not the stream's: the
+// call keeps its place with empty arguments and pi's argumentsError, so the
+// error goes back to the model instead of the whole answer being lost. An
+// object the SDK parsed already is taken as it is, whatever the schema says:
+// pi validates (and coerces) arguments itself.
+function toolArguments(input: unknown): Pick<ToolCall, "arguments" | "argumentsError"> {
+  if (input && typeof input === "object" && !Array.isArray(input)) return { arguments: input as ToolCall["arguments"] };
+  return parseToolCallArguments(typeof input === "string" ? input : input == null ? undefined : JSON.stringify(input));
 }
 
 function streamPortkeyAws(
@@ -212,7 +258,7 @@ function streamPortkeyAws(
         totalTokens: 0,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       },
-      stopReason: "stop",
+      stopReason: "pending",
       timestamp: Date.now(),
     };
     const textBlocks = new Map<string, StreamBlockState>();
@@ -252,14 +298,40 @@ function streamPortkeyAws(
     };
 
     // A deadline of its own, so a timeout reads as one rather than as an
-    // abort the user never asked for or an opaque stream failure.
-    const timeout = options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined;
+    // abort the user never asked for or an opaque stream failure. It bounds
+    // silence, not length: the wait for the reply, then each gap between
+    // stream events, as the OpenAI and Anthropic SDKs time a request (pi's
+    // timeoutMs). A long answer that keeps streaming is not cut off; one that
+    // stalls is.
+    const idle = new AbortController();
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutMs = options?.timeoutMs;
+    const rearm = () => {
+      if (timeoutMs === undefined) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => idle.abort(new DOMException(`no reply for ${timeoutMs} ms`, "TimeoutError")), timeoutMs);
+    };
+    const timeout = timeoutMs === undefined ? undefined : idle.signal;
+    // start once the request has answered: one refused before any reply ends
+    // as an error alone, as pi's own adapters end it.
+    let started = false;
+    const start = () => {
+      if (started) return;
+      started = true;
+      stream.push({ type: "start", partial: output });
+    };
     // What the gateway said about the one request made below, for an error
     // message: its trace id, to find the request in Portkey, and its own
     // words when it refused.
     let traceId: string | undefined;
     let refusal: string | undefined;
     try {
+      // setTimeout takes up to 2^31 - 1 ms; anything else is no timeout a
+      // timer can keep, and is refused before anything is sent.
+      if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2_147_483_647)) {
+        throw new Error(`portkey-bedrock: timeoutMs must be a positive number of milliseconds up to 2147483647, not ${timeoutMs}`);
+      }
+      rearm();
       const portkeyApiKey = options?.apiKey;
       if (!portkeyApiKey) throw new Error("portkey-bedrock: no account is signed in (Providers → Portkey Bedrock → sign in)");
 
@@ -277,7 +349,14 @@ function streamPortkeyAws(
           (entry): entry is [string, string] => typeof entry[1] === "string" && entry[0].toLowerCase() !== BASE_URL_HEADER,
         ),
       );
-      const configured = resolveTemplateHeaders(configuredHeaders, env);
+      // pi's contract: a header given as null suppresses a default of the
+      // same name (the config's, or x-portkey-debug from the log switch).
+      // The key headers are the account's own and are never suppressed.
+      const suppressed = new Set(Object.entries(options?.headers ?? {}).filter(([, value]) => value === null).map(([name]) => name.toLowerCase()));
+      suppressed.delete("x-portkey-api-key");
+      suppressed.delete("authorization");
+      const unsuppressed = (record: Record<string, string>) => Object.fromEntries(Object.entries(record).filter(([name]) => !suppressed.has(name.toLowerCase())));
+      const configured = unsuppressed(resolveTemplateHeaders(configuredHeaders, env));
       delete configured[BASE_URL_HEADER];
 
       const send = options?.fetch ?? globalThis.fetch;
@@ -288,7 +367,7 @@ function streamPortkeyAws(
         baseURL: accountBaseUrl,
         // Portkey requires both Bearer authentication and its own key header.
         apiKey: portkeyApiKey,
-        headers: providerHeaders(portkeyApiKey, { ...configured, ...switchHeaders(switches, configured) }),
+        headers: providerHeaders(portkeyApiKey, unsuppressed({ ...configured, ...switchHeaders(switches, configured) })),
         fetch: async (url, init) => {
           if (options?.onPayload && typeof init?.body === "string") {
             const payload: unknown = JSON.parse(init.body);
@@ -298,6 +377,7 @@ function streamPortkeyAws(
           // The body is a string, so it can be sent again as it is.
           const retries = typeof init?.body === "string" || init?.body == null ? switches.retry : 0;
           const response = await sendWithRetries(() => send(url, init), retries, signal);
+          rearm();
           traceId = response.headers.get("x-portkey-trace-id") ?? undefined;
           // A refusal is the gateway's own: read its body once here, since
           // the SDK only keeps the text of an error it recognises.
@@ -313,7 +393,7 @@ function streamPortkeyAws(
       });
 
       const systemPrompt = getCurrentSystemPrompt(context.messages);
-      const reasoningOptions = bedrockReasoningOptions(model, options?.reasoning);
+      const thinking = bedrockReasoning(model, options?.reasoning, options?.maxTokens, options?.thinkingBudgets);
       const cachePoint = cachePointFor(model, options?.cacheRetention, switches.cacheTtl1h);
       const result = streamText({
         model: bedrock(model.id as never),
@@ -327,12 +407,21 @@ function streamPortkeyAws(
               ...(cachePoint ? { providerOptions: cachePoint } : {}),
             }
           : undefined,
-        messages: convertMessages(context.messages, cachePoint),
+        messages: convertMessages(context.messages, model, cachePoint),
         tools: convertTools(getCurrentTools(context.messages)),
-        maxOutputTokens: options?.maxTokens ?? model.maxTokens,
-        reasoning: reasoningOptions ? undefined : mapReasoning(options?.reasoning, model.reasoning),
-        providerOptions: reasoningOptions,
-        temperature: model.reasoning && options?.reasoning ? undefined : options?.temperature,
+        // Nova 2 takes no output limit while it thinks hard (Bedrock refuses
+        // one, and the SDK would drop it with a warning).
+        maxOutputTokens: /(^|\.)amazon\.nova-2/.test(model.id) && ["high", "xhigh"].includes(thinking.reasoning ?? "")
+          ? undefined
+          : thinking.maxOutputTokens ?? options?.maxTokens ?? model.maxTokens,
+        reasoning: thinking.reasoning,
+        providerOptions: thinking.providerOptions,
+        // A reasoning model takes no temperature while it thinks, nor one that
+        // cannot stop thinking (off mapped to null: Claude Opus and Sonnet 5.5
+        // and later), since Bedrock refuses it there.
+        temperature: model.reasoning && (thinking.providerOptions || (thinking.reasoning ?? "none") !== "none" || model.thinkingLevelMap?.off === null)
+          ? undefined
+          : options?.temperature,
         toolChoice: options?.toolChoice,
         headers: requestHeaders,
         includeRawChunks: !!options?.onProviderStreamEvent,
@@ -342,13 +431,13 @@ function streamPortkeyAws(
         onError: () => {},
       });
 
-      stream.push({ type: "start", partial: output });
-
       let finished = false;
       let finishReason: FinishReason | undefined;
       let rawFinishReason: string | undefined;
       let guardrailTrace: unknown;
       for await (const part of result.stream) {
+        rearm();
+        if (part.type !== "error" && part.type !== "abort" && part.type !== "start" && part.type !== "start-step") start();
         if (part.type === "raw" && options?.onProviderStreamEvent) {
           // Observation must not interrupt the response if an observer fails.
           try { await options.onProviderStreamEvent(part.rawValue, model); } catch {}
@@ -379,7 +468,9 @@ function streamPortkeyAws(
             ensureReasoningBlock(part.id, part.providerMetadata);
             break;
           case "reasoning-delta": {
-            const state = ensureReasoningBlock(part.id, part.providerMetadata);
+            // Its metadata is applied below, once: a signature fragment
+            // applied twice would be joined twice.
+            const state = ensureReasoningBlock(part.id);
             const block = output.content[state.contentIndex];
             if (block.type !== "thinking") break;
             block.thinking += part.text;
@@ -393,7 +484,7 @@ function streamPortkeyAws(
             break;
           }
           case "reasoning-end": {
-            const state = ensureReasoningBlock(part.id, part.providerMetadata);
+            const state = ensureReasoningBlock(part.id);
             if (state.ended) break;
             state.ended = true;
             const block = output.content[state.contentIndex];
@@ -409,6 +500,8 @@ function streamPortkeyAws(
             break;
           }
           case "tool-input-start":
+            // Input of a call the model runs itself is no pi tool call.
+            if (part.providerExecuted) break;
             ensureToolBlock(part.id, part.toolName);
             break;
           case "tool-input-delta": {
@@ -430,12 +523,16 @@ function streamPortkeyAws(
             break;
           }
           case "tool-call": {
+            if (part.providerExecuted) break;
             const state = ensureToolBlock(part.toolCallId, part.toolName);
             if (state.ended) break;
             state.ended = true;
             const block = output.content[state.contentIndex];
             if (block.type !== "toolCall") break;
-            block.arguments = parseToolInput(part.input);
+            const parsed = toolArguments(part.input);
+            block.arguments = parsed.arguments;
+            if (parsed.argumentsError) block.argumentsError = parsed.argumentsError;
+            else delete block.argumentsError;
             delete state.arguments;
             stream.push({
               type: "toolcall_end",
@@ -447,12 +544,16 @@ function streamPortkeyAws(
           }
           case "finish-step":
             guardrailTrace = (part.providerMetadata?.bedrock as { trace?: unknown } | undefined)?.trace;
+            if (part.response?.id) output.responseId = part.response.id;
+            // The model Bedrock says it ran, when it names one of its own.
+            if (part.response?.modelId && part.response.modelId !== model.id) output.responseModel = part.response.modelId;
             break;
           case "finish":
             if (part.finishReason === "other") throw new Error("Portkey stream ended without a valid stop reason");
             finished = true;
             finishReason = part.finishReason;
             rawFinishReason = part.rawFinishReason;
+            if (part.rawFinishReason) output.rawStopReason = part.rawFinishReason;
             output.stopReason = mapFinishReason(part.finishReason);
             updateUsage(output, part.totalUsage, model);
             break;
@@ -473,6 +574,8 @@ function streamPortkeyAws(
       }
       if (output.stopReason === "error") throw new Error(finishErrorMessage(finishReason, rawFinishReason, guardrailTrace));
 
+      clearTimeout(idleTimer);
+      start();
       stream.push({
         type: "done",
         reason: output.stopReason as "stop" | "length" | "toolUse",
@@ -480,11 +583,12 @@ function streamPortkeyAws(
       });
       stream.end();
     } catch (error) {
+      clearTimeout(idleTimer);
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
       // A timeout or an abort is the user's own doing; only a failure owes
       // an explanation, and then in the gateway's words where it has any.
       if (timeout?.aborted && !options?.signal?.aborted) {
-        output.errorMessage = `portkey-bedrock: the request timed out after ${options!.timeoutMs} ms`;
+        output.errorMessage = `portkey-bedrock: the request timed out: nothing came for ${timeoutMs} ms`;
       } else if (output.stopReason === "error") {
         // With the gateway's own account of the refusal, the SDK's copy of
         // the body is left out: it repeats the same words and, for an IAM

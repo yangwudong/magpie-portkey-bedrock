@@ -31,7 +31,9 @@ export function toProviderModels(models: ModelConfig[], headers: Record<string, 
       id: model.id,
       name: model.name || model.id,
       reasoning: model.reasoning ?? defaults.reasoning,
-      thinkingLevelMap: model.thinkingLevelMap,
+      // An entry's own map, else its family's (none when it says it does
+      // not think).
+      thinkingLevelMap: model.thinkingLevelMap ?? ((model.reasoning ?? defaults.reasoning) ? defaults.thinkingLevelMap : undefined),
       input: model.input ?? defaults.input,
       cost: {
         input: model.cost?.input ?? 0,
@@ -49,34 +51,78 @@ export function toProviderModels(models: ModelConfig[], headers: Record<string, 
 // The chat variant of the exported union; the package keeps the union member unexported.
 type ChatModelConfig = Extract<ProviderModelConfig, { reasoning: unknown }>;
 
-// The gateway's /models endpoint reports no metadata, so ids beyond the catalog
-// get conservative per-family defaults derived from Bedrock's own ID scheme.
-// Anthropic ids (and Nova Pro/Premier) ship 1M contexts and cache pricing;
-// everything else gets the generic floor. Zero cost keeps accounting honest
-// rather than inventing per-model prices.
-function discoveredModelDefaults(id: string): Pick<ChatModelConfig, "reasoning" | "input" | "cost" | "contextWindow" | "maxTokens"> {
-  if (/anthropic\./.test(id) || /nova-(premier|pro)-v/.test(id)) {
-    return {
-      reasoning: true,
-      input: ["text", "image"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 1_000_000,
-      maxTokens: 64_000,
-    };
-  }
-  return {
-    reasoning: false,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200_000,
-    maxTokens: 8192,
-  };
+// A Claude id's family and version, from either naming scheme Bedrock
+// uses: claude-opus-4-8 and claude-3-7-sonnet. Region prefix and version
+// suffix are ignored (us.anthropic.claude-opus-4-6-v1,
+// anthropic.claude-haiku-4-5-20251001-v1:0).
+function claudeVersion(id: string): { family: string; major: number; minor: number } {
+  const name = /claude-[^.]*$/.exec(id)?.[0] ?? "";
+  const newer = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?=$|[-:@])/.exec(name);
+  if (newer) return { family: newer[1], major: Number(newer[2]), minor: Number(newer[3] ?? 0) };
+  const older = /^claude-(\d+)(?:-(\d{1,2}))?-([a-z]+)(?=$|[-:@])/.exec(name);
+  if (older) return { family: older[3], major: Number(older[1]), minor: Number(older[2] ?? 0) };
+  return { family: "", major: 0, minor: 0 };
 }
 
-// Lists what the gateway actually serves (OpenAI-style GET /models) and merges
-// it with the catalog: catalog entries keep their metadata, unknown ids are
-// added with conservative defaults. Throws so magpie logs the reason and keeps
-// the registered catalog.
+// The gateway's /models endpoint reports no metadata, so ids beyond the
+// catalog get per-family defaults derived from Bedrock's own id scheme, as
+// Bedrock documents the families: Claude 4.6 and later have 1M contexts and
+// adaptive thinking (xhigh from 4.7, and Opus and Sonnet 5.5 and later always
+// think), older Claude 200K; Nova 2 thinks, Nova 1 does not; everything else
+// gets the generic floor. Zero cost keeps accounting honest rather than
+// inventing per-model prices.
+export function discoveredModelDefaults(id: string): Pick<ChatModelConfig, "reasoning" | "thinkingLevelMap" | "input" | "cost" | "contextWindow" | "maxTokens"> {
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  if (/(^|\.)anthropic\.|claude-/.test(id)) {
+    const { family, major, minor } = claudeVersion(id);
+    const atLeast = (m: number, n: number) => major > m || (major === m && minor >= n);
+    if (atLeast(4, 6)) {
+      return {
+        reasoning: true,
+        thinkingLevelMap: {
+          ...(atLeast(4, 7) ? { xhigh: "xhigh" } : {}),
+          max: "max",
+          ...(atLeast(5, 5) && family !== "haiku" ? { off: null } : {}),
+        },
+        input: ["text", "image"], cost, contextWindow: 1_000_000, maxTokens: 128_000,
+      };
+    }
+    return { reasoning: atLeast(3, 7), input: ["text", "image"], cost, contextWindow: 200_000, maxTokens: atLeast(3, 7) ? 64_000 : 8192 };
+  }
+  if (/(^|\.)amazon\.nova-2/.test(id)) {
+    return { reasoning: true, input: ["text", "image"], cost, contextWindow: 1_000_000, maxTokens: 65_535 };
+  }
+  if (/(^|\.)amazon\.nova-/.test(id)) {
+    return {
+      reasoning: false,
+      input: /nova-micro/.test(id) ? ["text"] : ["text", "image"],
+      cost,
+      contextWindow: /nova-premier/.test(id) ? 1_000_000 : /nova-micro/.test(id) ? 128_000 : 300_000,
+      maxTokens: 10_000,
+    };
+  }
+  return { reasoning: false, input: ["text"], cost, contextWindow: 128_000, maxTokens: 8192 };
+}
+
+// A listed entry's Bedrock model id. Portkey's integrated list names a
+// model `@provider/id` and gives the bare id as its slug.
+function bareId(id: string): string {
+  return id.replace(/^@[^/]+\//, "");
+}
+
+// What the provider allows includes models no chat can run: rerankers,
+// embedders, image, video and speech models. Only chat models are offered.
+export function isChatModel(id: string): boolean {
+  return !/(rerank|embed|stability\.|stable-|titan-image|nova-canvas|nova-reel|nova-sonic|marengo|pegasus|luma\.|image|tts|transcribe)/.test(id);
+}
+
+// Lists what the account's provider allows (Portkey's integrated model list:
+// the models enabled for the provider in its Model Catalog, rather than the
+// upstream's own list, which Bedrock gives only to IAM principals allowed
+// bedrock:ListFoundationModels). That list is the model picker: catalog
+// entries keep their metadata, other ids get per-family defaults, and the
+// config file's own models stay whatever is listed. Throws so magpie logs
+// the reason and keeps the registered catalog.
 export async function discoverGatewayModels(
   config: PortkeyConfig,
   context: GatewayModelContext,
@@ -96,24 +142,33 @@ export async function discoverGatewayModels(
   });
   delete headers[BASE_URL_HEADER];
   const res = await send(`${base}/models`, {
-    headers: { ...headers, authorization: `Bearer ${account.apiKey}`, "x-portkey-api-key": account.apiKey },
+    headers: {
+      ...headers,
+      authorization: `Bearer ${account.apiKey}`,
+      "x-portkey-api-key": account.apiKey,
+      "x-portkey-fetch-integrated-models": "true",
+    },
     signal: context.signal,
   });
   if (!res.ok) {
-    // A gateway without a model list is fine, and so is one that answers
-    // nothing here. A refusal is not: the catalog stays, and the reason goes
-    // to the log, so a key that cannot list models does not look like a
-    // gateway that simply has no models.
-    if (res.status === 404) return catalog();
-    // A refusal by the key, the organization's policy or a guardrail keeps
-    // the catalog and says why. The policy ones name a setting to change.
-    if (res.status === 403 || res.status === 400 || res.status === 446) {
+    // Every path reads or lets go of the body, so the connection is freed.
+    // A gateway without a model list is fine.
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {});
+      return catalog();
+    }
+    // A refusal by the key, its budget, the organization's policy or a
+    // guardrail keeps the catalog and says why, so a key that cannot list
+    // models does not look like a gateway that simply has no models.
+    if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 412 || res.status === 446) {
       const text = await res.text();
       const refusal = readGatewayRefusal(res.status, text);
-      if (res.status === 403 || refusal.kind === "blocked" || refusal.kind === "guardrail") {
+      if (res.status === 403 || refusal.kind !== "unknown") {
         log(`portkey-bedrock: ${modelListRefusal(res.status, text)}`);
         return catalog();
       }
+    } else {
+      await res.body?.cancel().catch(() => {});
     }
     throw new Error(`portkey-bedrock: GET ${base}/models answered ${res.status}`);
   }
@@ -127,28 +182,34 @@ export async function discoverGatewayModels(
   } catch {
     body = undefined;
   }
-  const entries = Array.isArray((body as { data?: unknown } | null)?.data)
+  const list = Array.isArray((body as { data?: unknown } | null)?.data)
     ? (body as { data: unknown[] }).data
     : Array.isArray(body)
       ? body
-      : [];
-  if (!entries.length) {
-    log(`portkey-bedrock: ${modelListRefusal(res.status, text)}`);
+      : undefined;
+  const entries = list ?? [];
+  const listed: Array<{ id: string; name?: string }> = [];
+  for (const entry of entries as Array<string | { id?: unknown; slug?: unknown; name?: unknown }>) {
+    const raw = typeof entry === "string" ? entry : typeof entry?.slug === "string" ? entry.slug : typeof entry?.id === "string" ? entry.id : undefined;
+    const id = raw ? bareId(raw) : undefined;
+    if (!id || !isChatModel(id) || listed.some((model) => model.id === id)) continue;
+    const name = typeof entry === "object" && typeof entry?.name === "string" && entry.name ? entry.name : undefined;
+    listed.push({ id, name });
+  }
+  if (!listed.length) {
+    log(`portkey-bedrock: ${
+      !list ? modelListRefusal(res.status, text)
+        : entries.length ? "the provider allows no chat model this plugin can serve; the built-in catalog stays"
+          : "the provider listed no models; the built-in catalog stays"
+    }`);
     return catalog();
   }
 
-  const merged = catalog();
-  const known = new Set(merged.map((model) => model.id));
-  for (const entry of entries) {
-    const id = typeof entry === "string" ? entry : entry?.id;
-    if (!id || known.has(id)) continue;
-    known.add(id);
-    merged.push({
-      id,
-      name: (typeof entry === "object" && entry.name) || id,
-      ...discoveredModelDefaults(id),
-      headers: modelHeaders(config.headers),
-    });
-  }
-  return merged;
+  const known = new Map(catalog().map((model) => [model.id, model]));
+  const fromFile = new Set(config.models.filter((model) => model.fromConfig).map((model) => model.id));
+  const models: ProviderModelConfig[] = listed.map(({ id, name }) => known.get(id) ?? {
+    id, name: name ?? id, ...discoveredModelDefaults(id), headers: modelHeaders(config.headers),
+  });
+  for (const id of fromFile) if (!listed.some((model) => model.id === id)) models.push(known.get(id)!);
+  return models;
 }

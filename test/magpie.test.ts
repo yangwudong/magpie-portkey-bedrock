@@ -28,7 +28,12 @@ test("Magpie's actual Bun host: discovery, account keys, Anthropic SSE/JSON, thi
     if (req.method === "GET" || raw.length === 0) {
       requests.push({ headers: req.headers, body: null });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: [{ id: "vendor.discovered-v1:0", name: "Discovered" }] }));
+      // Portkey's integrated list: the provider's models, the bare id as slug.
+      res.end(JSON.stringify({ object: "list", data: [
+        { id: `@aws-test/${model}`, slug: model, object: "model" },
+        { id: "@aws-test/vendor.discovered-v1:0", slug: "vendor.discovered-v1:0", object: "model" },
+        { id: "@aws-test/cohere.rerank-v3-5:0", slug: "cohere.rerank-v3-5:0", object: "model" },
+      ] }));
       return;
     }
     requests.push({ headers: req.headers, body: JSON.parse(raw) });
@@ -152,18 +157,19 @@ test("Magpie's actual Bun host: discovery, account keys, Anthropic SSE/JSON, thi
     assert.equal(init.result.plugins[0].error, undefined, init.result.plugins[0].error ?? stderr());
     assert.deepEqual(init.result.plugins[0].provides, ["portkey-bedrock"]);
     const { result: providers } = await rpc("providers");
-    assert.equal(providers[0].models.length, 15);
+    assert.equal(providers[0].models.length, JSON.parse(readFileSync(join(root, "models.json"), "utf8")).length);
     assert.ok(providers[0].models.find((m: any) => m.id === model).variants.includes("max"));
     const first = await signInForm(undefined, `http://127.0.0.1:${port}/v1`, "@aws-test", "first-test-key", "Team A");
     assert.equal(first, "portkey-bedrock");
-    // The signed-in account triggers the model refresh: the gateway's list is
-    // merged into the catalog.
+    // The signed-in account triggers the model refresh: what its provider
+    // allows is the picker, the reranker left out.
     const listed = await rpc("providers");
-    assert.equal(listed.result[0].models.length, 16, stderr());
+    assert.deepEqual(listed.result[0].models.map((m: any) => m.id), [model, "vendor.discovered-v1:0"], stderr());
     assert.ok(listed.result[0].models.some((m: any) => m.id === "vendor.discovered-v1:0"));
-    const listedRequest = requests.find((r) => r.body === null);
+    const listedRequest = requests.find((r) => r.body === null)!;
     assert.ok(listedRequest, "the gateway was asked for its model list");
     assert.equal(listedRequest.headers["x-portkey-api-key"], "first-test-key");
+    assert.equal(listedRequest.headers["x-portkey-fetch-integrated-models"], "true");
     const stream = await ask();
     assert.equal(stream.head.status, 200, stream.data);
     assert.match(stream.head.headers["content-type"], /text\/event-stream/);

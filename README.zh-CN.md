@@ -7,6 +7,14 @@
 English documentation: [README.md](./README.md)
 
 > [!IMPORTANT]
+> **升级到 2.7.0** 有两处你可能会注意到的变化：
+>
+> - **provider slug 必须是 Model Catalog 的 slug，带上它的 `@`**（`@your-bedrock-provider`）。`bedrock` 这样的普通名字不对应任何保存好的 provider：它会让 Portkey 去要内联的 AWS 凭证，而本插件从不发送凭证。用这种名字登录的账号在你重新登录前照常可用，重新登录时表单会要求带 `@`。
+> - **`timeoutMs` 限制的是静默时间，不是总时长**：网关多久没有任何输出——回复之前，或两次流事件之间——就算超时，与 OpenAI 和 Anthropic SDK 计时的方式一样。持续输出的长回答不再被截断；卡住的仍会超时。`timeoutMs` 不是正的毫秒数（上限 2147483647）时立即报错，而不是一个永远不结束的请求。
+>
+> 模型选择器现在显示你的 provider 在 Portkey Model Catalog 里允许的模型（见[模型](#模型)）。
+
+> [!IMPORTANT]
 > **从 1.2.x 及更早版本升级：请重新登录所有账号。** 每个账号的网关、路由和名称现在都来自登录表单，配置文件不再决定路由。
 >
 > 1. **登出所有已有的 Portkey Bedrock 账号**（Providers → Portkey Bedrock）。旧版本的账号只有 key、没有网关，它的请求会以 `Provider is not configured` 失败。这些请求不会发出，key 不会离开你的机器。
@@ -18,15 +26,17 @@ English documentation: [README.md](./README.md)
 - 经 `@ai-sdk/amazon-bedrock` 的原生 Bedrock Converse 流式输出。
 - GUI 登录表单：**网关地址、Portkey provider slug、API key**，外加选填的账号名称——无需改配置文件、无需浏览器。每个账号路由到自己的网关。
 - 多账号：每个已登录账号自带 key、网关地址和 provider 路由；magpie 按账号做轮转、故障切换和限流。
-- 动态模型发现：账号登录后，provider 会请求**该账号网关**的模型列表（`GET /v1/models`），把账号实际可用的模型合并进目录；失败时保留目录。
-- 文本、视觉、流式工具参数与工具结果，包括图片结果和失败的工具。工具参数按增量解析——耗时与流长度线性相关，而非平方级。
-- 推理强度档位（声明处含 `xhigh`、`max`）；带签名和已脱敏的思考在回放时保留。思考以 `display: summarized` 流式输出，首个 token 在模型推理时即可到达，而不是等整个推理结束。
+- 动态模型发现：账号登录后，模型选择器显示该账号的 provider 在 Portkey Model Catalog 里允许的对话模型（`GET /v1/models`，带 `x-portkey-fetch-integrated-models`），目录里认识的模型沿用目录的名称、上限和价格；失败时保留目录。
+- 文本、视觉、流式工具参数与工具结果，包括图片结果和失败的工具。工具参数按增量解析——耗时与流长度线性相关，而非平方级。被长度上限截断的参数不会让整条回答作废，而是作为错误交还给模型。
+- 出过错的对话能继续：中断或失败的一轮不再回放，没有结果的 tool call 会补上一个，其它 provider 的 tool call id 会转成 Bedrock 接受的形式（`[a-zA-Z0-9_-]{1,64}`），别的模型带签名的思考以纯文本回放，而不是带着 Bedrock 会拒绝的签名。
+- 推理强度档位（声明处含 `xhigh`、`max`）；带签名和已脱敏的思考在回放时保留。思考以 `display: summarized` 流式输出，首个 token 在模型推理时即可到达，而不是等整个推理结束。按预算思考的 Claude（4.5 及更早）会把预算放进它的输出上限之内，与 pi 自带的 Bedrock 适配器一致；自己决定是否推理或不推理的模型不发推理设置。
 - prompt-cache 检查点按模型家族下发（仅 Claude 与 Nova——其余 Bedrock 家族会忽略或拒绝 `cachePoint`），支持 `cacheRetention`，包括 Bedrock 的一小时 TTL（`long`）。
-- input/output/cache-read/cache-write token 用量统计，按目录价计算成本。
-- 取消、请求超时、载荷检查和响应钩子。
+- input/output/cache-read/cache-write token 用量统计，按目录价计算成本；一小时缓存写入单独计数（pi 按两倍输入价计费）。
+- 取消、空闲超时、载荷检查和响应钩子。pi 传为 `null` 的请求头会抑制同名的默认头。
 - HTTP 状态码和重试头转发给 magpie，接入它的路由与故障切换。
 - Portkey 拒绝请求时，报错会用它自己的话说明原因和该改什么：预算耗尽、key 缺少 scope、AWS 主体缺少 IAM 权限、组织只接受保存好的 provider 或配置（`inline_…_blocked`），或者组织的护栏要求记录日志（`446`）。报错里带有这次请求的 Portkey trace id。
-- 可能会好转的失败（`429`、`408`、`5xx`）会在同一个账号上重发，这样账号的提示词缓存还能再读到，而不用换个账号重新写一遍。
+- 可能会好转的失败（`429`、`408`、`5xx`，或在任何回复之前连接被重置）会在同一个账号上重发，这样账号的提示词缓存还能再读到，而不用换个账号重新写一遍。
+- 报错保持简短，不含你的 AWS 账号 id：代理的 HTML 错误页只保留开头，ARN 里的账号显示为 `<account>`。
 
 ## 在 magpie 里安装
 
@@ -44,8 +54,8 @@ magpie plugin add "$PWD/magpie-portkey-bedrock"
 
 然后用你的 **Portkey 网关账号**登录（在应用里 Providers 页点登录，或 `magpie plugin login portkey-bedrock`）。登录表单依次提问，答完最后一项就保存账号——不开浏览器，也没有别的确认步骤：
 
-1. **网关地址（Base URL）**——该账号的 Portkey 网关 Bedrock 兼容地址。请求发往 `/model/{编码后的模型 id}/converse-stream`。
-2. **Provider slug**——该账号的 `x-portkey-provider` 路由：你在 Portkey Model Catalog 里那个 Bedrock provider 的 slug，写成 `@your-bedrock-provider`。必填。
+1. **网关地址（Base URL）**——该账号的 Portkey 网关地址，以 `/v1` 结尾。请求发往 `/model/{编码后的模型 id}/converse-stream`。
+2. **Provider slug**——该账号的 `x-portkey-provider` 路由：你在 Portkey Model Catalog 里那个 Bedrock provider 的 slug，带上它的 `@`（`@your-bedrock-provider`）。必填。
 3. **API key**——该账号的 Portkey 网关 key。
 4. **账号名称**（选填）——magpie 列表里显示的名字。留空则用 key 的首尾各四位命名，形如 `API key AbCd…Yz12`，key 的其余部分不会显示。
 
@@ -96,24 +106,25 @@ magpie 会按需安装 Bun、插件的运行时依赖和它的 pi 运行时。�
 - `headers`：随所有账号请求发送的额外非敏感网关头。
 - `models`：网关 `/models` 列表里不显示、但能直接按 id 调用的隐藏模型（如 `["us.anthropic.claude-fable-5-2"]`）。条目格式同 `models.json`；它们总会被注册，与目录同 id 的条目会覆盖目录里的那个。
 
-在 magpie 的 Options 里把开关名拼错（比如把 `log` 写成 `logs`）会被拒绝，原因写进 magpie 的日志，而不是被悄悄忽略——否则你以为关掉的开关其实还开着。配置文件里出现非开关的名字则没关系，因为它不只放开关。
+在 magpie 的 Options 里把开关名拼错（比如把 `log` 写成 `logs`）会被拒绝，原因写进 magpie 的日志，而不是被悄悄忽略——否则你以为关掉的开关其实还开着。配置文件里出现非开关的名字则没关系，因为它不只放开关；但看起来像是换了大小写或拼法的开关或字段（`Retry`、`cache_ttl_1h`）会在 magpie 的日志里点名。
 
-旧版本文件里的 `baseUrl` 和 `provider` 会被忽略——它们已不决定任何路由。凭证只放在 magpie 的登录里，不进这个文件：读取器会拒绝 API key 和敏感头（`apiKey`、`virtualKey`、`authorization`、`*-api-key`、`token`、`secret`、`cookie`）。改完重启插件生效。
+旧版本文件里的 `baseUrl` 和 `provider` 会被忽略——它们已不决定任何路由。凭证只放在 magpie 的登录里，不进这个文件：读取器会拒绝 API key、AWS 凭证和敏感头，不分大小写和拼法（`apiKey`、`API_KEY`、`virtualKey`、`awsSecretAccessKey`、`authorization`、`*-api-key`、`token`、`secret`、`cookie`）。决定账号路由的头（`x-portkey-provider` 和本插件自己的 `x-portkey-account-…`）来自各账号的登录，这里不分大小写一律拒绝；`configId` 与 `x-portkey-config` 头同时出现也会被拒绝，因为两者都会设置 config。改完重启插件生效。
 
-插件启动时会逐条检查模型条目：未知字段（如 `contextwindow`）或类型不对都会报出来，并指明是哪一条。读不了的配置文件不会让插件挂掉：provider 仍会用内置目录加载，原因写进 magpie 的日志。
+插件启动时会逐条检查模型条目：未知字段（如 `contextwindow`）、类型不对、价格不是 0 及以上的有限数，或 `thinkingLevelMap` 的值不是思考档位，都会报出来，并指明是哪一条。读不了的配置文件不会让插件挂掉：provider 仍会用内置目录加载，原因写进 magpie 的日志。
 
 请求以未压缩形式发送。Portkey 线上网关按纯 JSON 解析请求体、不做解压：gzip 或 deflate 的请求体在 `/model/{id}/converse-stream` 和 `/v1/messages` 上都会返回 `400`（`Value null at 'messages'`），即使只有 95 字节也一样。要压缩请求需要网关先支持请求解压。响应同样不压缩，发 `Accept-Encoding: gzip, br` 也不会改变响应头。
 
 ## 模型
 
-`models.json` 是可编辑的目录。条目可以是模型 ID 字符串，或带 `id`、`name`、`reasoning`、`thinkingLevelMap`、`input`、`contextWindow`、`maxTokens`、`cost` 的对象。价格是 USD / 百万 token，`input`、`output`、`cacheRead`、`cacheWrite` 分列。条目没写的字段按模型系列取默认值：Anthropic 与 Nova Pro / Premier 开启推理、支持图片、1M 上下文、64K 输出；其他系列只支持文本、不开推理、200K 上下文、8K 输出。价格默认为 0。
+`models.json` 是可编辑的目录。条目可以是模型 ID 字符串，或带 `id`、`name`、`reasoning`、`thinkingLevelMap`、`input`、`contextWindow`、`maxTokens`、`cost` 的对象。价格是 USD / 百万 token，`input`、`output`、`cacheRead`、`cacheWrite` 分列。条目没写的字段按模型系列和版本取默认值：Claude 4.6 及以后为自适应思考、带 `max`（4.7 起还有 `xhigh`；Opus 和 Sonnet 5.5 及以后不能关闭思考）、支持图片、1M 上下文、128K 输出；更早的 Claude 为 200K 上下文；Nova 2 推理，Nova 1 不推理；其他系列只支持文本、不开推理、128K 上下文、8K 输出。价格默认为 0。
 
-内置目录覆盖当前 Bedrock 主力型号，外加常见的 Amazon / DeepSeek / Meta / Mistral 模型。可用性、上限和价格取决于你的 AWS 账号和 Portkey 路由，请按需调整目录。账号登录后，magpie 会通过 provider 的 `refreshModels` 刷新列表：网关 `/models` 的响应与目录合并——目录条目保留自己的元数据，未知 id 以保守默认值加入。目录里的 `name` 是 magpie 模型选择器显示的名字（如 `Claude Opus 5.5`，而不是原始 Bedrock id）；请求用的仍然是 id。
+内置目录的名称、上限和价格取自 pi 自带的 Amazon Bedrock 目录（`us.` id 为美国跨区域价格）。可用性、上限和价格取决于你的 AWS 账号和 Portkey 路由，请按需调整目录。账号登录后，magpie 会通过 provider 的 `refreshModels` 刷新列表，请求的是**该账号的 provider 在 Portkey Model Catalog 里启用的模型**（Portkey 的 integrated 模型列表），而不是 Bedrock 自己的列表——后者只回答有 `bedrock:ListFoundationModels` 权限的 AWS 主体。provider 允许的模型按它的顺序成为模型选择器的内容，没法对话的模型（rerank、embedding、图像、视频和语音模型）不列出。目录条目保留自己的元数据，其它 id 用上面的默认值，`config.json` 里列出的模型无论 provider 是否列出都保留。目录里的 `name` 是 magpie 模型选择器显示的名字（如 `Claude Opus 5.5 (US)`，而不是原始 Bedrock id）；请求用的仍然是 id。
 
-网关不肯列出模型时，目录保留，原因写进 magpie 的日志，而不是让刷新失败：
+网关不肯列出模型，或一个也没列出时，目录保留，原因写进 magpie 的日志，而不是让刷新失败：
 
-- Portkey 自己的拒绝（例如 `403` 带 `Error Code: 033`）：API key 可能没有列出模型的 scope（`completions.write`），或者 provider slug 属于另一个 workspace。
-- AWS 的拒绝，指明了 IAM action（例如 `bedrock:ListFoundationModels`）：路由背后的 AWS 主体没有这个权限。对话不受影响；可以在 AWS 里放行，或者直接在 `config.json` 的 `models` 里手动列出（见上文）。
+- Portkey 自己的拒绝（例如 `403` 带 `Error Code: 033`，或预算用完时的 `412`）：API key 可能没有列出模型的 scope（`completions.write`），provider slug 可能属于另一个 workspace，或者需要提高预算。
+- AWS 的拒绝，指明了 IAM action：路由背后的 AWS 主体没有这个权限。对话不受影响；可以在 AWS 里放行，或者直接在 `config.json` 的 `models` 里手动列出（见上文）。
+- 列表为空，或其中没有对话模型：如实说明。
 
 其它失败（`5xx`、不是网关自己给出的错误）只报告状态码和网关的原话，不加建议：里面没有你能据以行动的信息。
 
@@ -123,21 +134,38 @@ magpie 会按需安装 Bun、插件的运行时依赖和它的 pi 运行时。�
 
 | 名称 | 模型 id | 上下文 | 最大输出 |
 | --- | --- | ---: | ---: |
-| Claude Haiku 4.5 | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | 200,000 | 64,000 |
-| Claude Opus 4.8 | `us.anthropic.claude-opus-4-8` | 1,000,000 | 64,000 |
-| Claude Opus 5 | `us.anthropic.claude-opus-5` | 1,000,000 | 64,000 |
-| Claude Opus 5.5 | `us.anthropic.claude-opus-5-5` | 1,000,000 | 128,000 |
-| Claude Sonnet 5 | `us.anthropic.claude-sonnet-5` | 1,000,000 | 64,000 |
-| Claude Sonnet 5.5 | `us.anthropic.claude-sonnet-5-5` | 1,000,000 | 128,000 |
+| Claude Haiku 4.5 (US) | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | 200,000 | 64,000 |
+| Claude Opus 4.8 (US) | `us.anthropic.claude-opus-4-8` | 1,000,000 | 128,000 |
+| Claude Opus 5 (US) | `us.anthropic.claude-opus-5` | 1,000,000 | 128,000 |
+| Claude Opus 5.5 (US) | `us.anthropic.claude-opus-5-5` | 1,000,000 | 128,000 |
+| Claude Sonnet 5 (US) | `us.anthropic.claude-sonnet-5` | 1,000,000 | 128,000 |
+| Claude Sonnet 5.5 (US) | `us.anthropic.claude-sonnet-5-5` | 1,000,000 | 128,000 |
 | Claude Sonnet 4.5 | `anthropic.claude-sonnet-4-5-20250929-v1:0` | 200,000 | 64,000 |
 | Claude 3.5 Haiku | `anthropic.claude-3-5-haiku-20241022-v1:0` | 200,000 | 8,192 |
-| Nova Premier | `amazon.nova-premier-v1:0` | 1,000,000 | 32,000 |
-| Nova Pro | `amazon.nova-pro-v1:0` | 300,000 | 6,400 |
-| Nova Lite | `amazon.nova-lite-v1:0` | 300,000 | 6,400 |
-| Nova Micro | `amazon.nova-micro-v1:0` | 128,000 | 4,096 |
+| Nova Premier | `amazon.nova-premier-v1:0` | 1,000,000 | 10,000 |
+| Nova Pro | `amazon.nova-pro-v1:0` | 300,000 | 10,000 |
+| Nova Lite | `amazon.nova-lite-v1:0` | 300,000 | 10,000 |
+| Nova Micro | `amazon.nova-micro-v1:0` | 128,000 | 10,000 |
 | DeepSeek R1 | `deepseek.r1-v1:0` | 128,000 | 8,192 |
-| Llama 3.3 70B | `meta.llama3-3-70b-instruct-v1:0` | 128,000 | 8,192 |
-| Pixtral Large | `mistral.pixtral-large-2502-v1:0` | 128,000 | 8,192 |
+| Llama 3.3 70B Instruct | `meta.llama3-3-70b-instruct-v1:0` | 128,000 | 4,096 |
+| Pixtral Large (25.02) | `mistral.pixtral-large-2502-v1:0` | 128,000 | 8,192 |
+| Claude Opus 4.7 (US) | `us.anthropic.claude-opus-4-7` | 1,000,000 | 128,000 |
+| Claude Opus 4.6 (US) | `us.anthropic.claude-opus-4-6-v1` | 1,000,000 | 128,000 |
+| Claude Sonnet 4.6 (US) | `us.anthropic.claude-sonnet-4-6` | 1,000,000 | 128,000 |
+| Claude Haiku 5.5 (US) | `us.anthropic.claude-haiku-5-5` | 1,000,000 | 128,000 |
+| Claude Sonnet 4.5 (US) | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | 200,000 | 64,000 |
+| Claude Opus 4.5 (Global) | `global.anthropic.claude-opus-4-5-20251101-v1:0` | 200,000 | 64,000 |
+| Claude 3.5 Haiku (US) | `us.anthropic.claude-3-5-haiku-20241022-v1:0` | 200,000 | 8,192 |
+| Nova Premier (US) | `us.amazon.nova-premier-v1:0` | 1,000,000 | 10,000 |
+| Nova Pro (US) | `us.amazon.nova-pro-v1:0` | 300,000 | 10,000 |
+| Nova Lite (US) | `us.amazon.nova-lite-v1:0` | 300,000 | 10,000 |
+| Nova Micro (US) | `us.amazon.nova-micro-v1:0` | 128,000 | 10,000 |
+| Llama 3.3 70B Instruct (US) | `us.meta.llama3-3-70b-instruct-v1:0` | 128,000 | 4,096 |
+| Llama 4 Maverick 17B Instruct (US) | `us.meta.llama4-maverick-17b-instruct-v1:0` | 1,000,000 | 8,192 |
+| Llama 4 Scout 17B Instruct (US) | `us.meta.llama4-scout-17b-instruct-v1:0` | 10,000,000 | 8,192 |
+| GPT-6.1 Terra (US) | `us.openai.gpt-6.1-terra` | 1,050,000 | 128,000 |
+| Palmyra X5 (US) | `us.writer.palmyra-x5-v1:0` | 1,040,000 | 8,192 |
+| Palmyra X4 (US) | `us.writer.palmyra-x4-v1:0` | 122,880 | 8,192 |
 
 ## 在 pi 里使用
 
@@ -162,7 +190,16 @@ bun install --ignore-scripts
 bun run check   # typecheck + 测试
 ```
 
-测试用真实的 AWS event-stream 帧对 Bedrock SDK 验证认证、转换、工具、图片、推理、缓存标记、用量、Unicode 块边界、取消和失败。不使用真实凭证。
+测试用真实的 AWS event-stream 帧对 Bedrock SDK 验证认证、转换、工具、图片、推理、缓存标记、用量、Unicode 块边界、取消和失败，2.7.0 修复的每个问题各有一个回归测试。不使用真实凭证。
+
+对真实网关测试（会花少量 token）：
+
+```sh
+cp .env.example .env   # 已被 git 忽略；填入 PORTKEY_BASE_URL、PORTKEY_API_KEY、PORTKEY_PROVIDER
+bun run live           # 用 LIVE_MODELS=… 选择模型
+```
+
+它对每个模型发送一次普通回答、一次带思考的 tool call 并带签名回放（同时验证提示词缓存），以及一段含其它 provider 的长 tool id、中途被中断的 tool call 的对话。输出里的网关、key、provider slug 和 AWS 账号都已打码。
 
 集成覆盖：
 

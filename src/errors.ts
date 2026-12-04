@@ -78,7 +78,7 @@ export function readGatewayRefusal(status: number, body: unknown): GatewayRefusa
   }
   const error = typeof object === "object" && object !== null ? (object as { error?: { message?: unknown; code?: unknown } }).error : undefined;
   const said = typeof error?.message === "string" ? error.message : text;
-  const quoted = said.replace(/\s+/g, " ").trim().slice(0, 300).replace(/[.。]+$/, "");
+  const quoted = redact(said).replace(/\s+/g, " ").trim().slice(0, 300).replace(/[.。]+$/, "");
   const iam = /is not authorized to perform:?\s*([a-zA-Z0-9:*_-]+)/.exec(text);
   if (iam) return { kind: "aws", action: iam[1] };
   // Only Portkey's own codes: a Bedrock 400 (a validationException) is the
@@ -181,8 +181,25 @@ export function requestRefusal(status: number, body: unknown): string | undefine
   return `${refusalLine(refusal)}. ${advice}`;
 }
 
+// What of an error may be shown. The AWS account in an ARN or IAM message is
+// left out — an error message gets copied into chats and screenshots, and the
+// IAM refusal above already leaves it out — and so is all but the start of a
+// long body, such as a proxy's HTML error page.
+const BODY_SHOWN = 500;
+export function redact(text: string): string {
+  return text
+    .replace(/(arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:)\d{12}(?=:)/g, "$1<account>")
+    .replace(/(\baccount[ :#]*)\d{12}\b/gi, "$1<account>");
+}
+function shortBody(text: string): string {
+  const flat = redact(text).replace(/\s+/g, " ").trim();
+  return flat.length > BODY_SHOWN ? `${flat.slice(0, BODY_SHOWN)}… (${flat.length - BODY_SHOWN} more characters)` : flat;
+}
+
 export function formatError(error: unknown): string {
-  if (error instanceof Error) {
+  // The SDK reports an error Bedrock sends inside the stream as a plain
+  // object (message, type), not always as an Error.
+  if (error instanceof Error || (error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string")) {
     const apiError = error as Error & { responseBody?: unknown; statusCode?: number; type?: unknown };
     const responseBody =
       typeof apiError.responseBody === "string"
@@ -190,14 +207,14 @@ export function formatError(error: unknown): string {
         : apiError.responseBody === undefined
           ? undefined
           : JSON.stringify(apiError.responseBody);
-    const message = apiError.message || "API request failed";
+    const message = redact(apiError.message || "API request failed");
     // Bedrock's in-stream exceptions carry their name (validationException,
     // throttlingException, ...) as type; keep it so the cause is visible.
     const type = typeof apiError.type === "string" && !message.startsWith(apiError.type) ? apiError.type : undefined;
     return [
       type ? `Bedrock ${type}: ${message}` : message,
       apiError.statusCode ? `(HTTP ${apiError.statusCode})` : undefined,
-      responseBody,
+      responseBody ? shortBody(responseBody) : undefined,
     ]
       .filter(Boolean)
       .join(" ");
