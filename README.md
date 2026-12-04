@@ -183,7 +183,7 @@ This package is a **pi extension**: the real `@ai-sdk/amazon-bedrock` SDK runs h
 
 ## Development and verification
 
-Tested with pi 1.5.2 and magpie's Bun plugin host.
+Tested with pi 1.8.0 and magpie's Bun plugin host.
 
 ```sh
 bun install --ignore-scripts

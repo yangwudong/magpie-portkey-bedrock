@@ -183,7 +183,7 @@ pi -e ./index.ts
 
 ## 开发与验证
 
-在 pi 1.5.2 和 magpie 的 Bun 插件宿主上测试。
+在 pi 1.8.0 和 magpie 的 Bun 插件宿主上测试。
 
 ```sh
 bun install --ignore-scripts
