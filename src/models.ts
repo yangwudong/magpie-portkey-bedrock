@@ -24,8 +24,9 @@ function modelHeaders(headers: Record<string, string>): Record<string, string> |
 
 // Fields an entry leaves out take the same per-family defaults a discovered
 // id gets, so a bare id means the same thing in a config file as on /models.
+// A hidden entry is not offered at all.
 export function toProviderModels(models: ModelConfig[], headers: Record<string, string>): ProviderModelConfig[] {
-  return models.map((model) => {
+  return models.filter((model) => !model.hidden).map((model) => {
     const defaults = discoveredModelDefaults(model.id);
     return {
       id: model.id,
@@ -188,11 +189,15 @@ export async function discoverGatewayModels(
       ? body
       : undefined;
   const entries = list ?? [];
+  // A provider can allow what Bedrock will not run (a base id that needs an
+  // inference profile, a model past its end of life); the catalog marks
+  // those hidden, and they are left out as non-chat models are.
+  const hidden = new Set(config.models.filter((model) => model.hidden).map((model) => model.id));
   const listed: Array<{ id: string; name?: string }> = [];
   for (const entry of entries as Array<string | { id?: unknown; slug?: unknown; name?: unknown }>) {
     const raw = typeof entry === "string" ? entry : typeof entry?.slug === "string" ? entry.slug : typeof entry?.id === "string" ? entry.id : undefined;
     const id = raw ? bareId(raw) : undefined;
-    if (!id || !isChatModel(id) || listed.some((model) => model.id === id)) continue;
+    if (!id || !isChatModel(id) || hidden.has(id) || listed.some((model) => model.id === id)) continue;
     const name = typeof entry === "object" && typeof entry?.name === "string" && entry.name ? entry.name : undefined;
     listed.push({ id, name });
   }
@@ -206,7 +211,7 @@ export async function discoverGatewayModels(
   }
 
   const known = new Map(catalog().map((model) => [model.id, model]));
-  const fromFile = new Set(config.models.filter((model) => model.fromConfig).map((model) => model.id));
+  const fromFile = new Set(config.models.filter((model) => model.fromConfig && !model.hidden).map((model) => model.id));
   const models: ProviderModelConfig[] = listed.map(({ id, name }) => known.get(id) ?? {
     id, name: name ?? id, ...discoveredModelDefaults(id), headers: modelHeaders(config.headers),
   });

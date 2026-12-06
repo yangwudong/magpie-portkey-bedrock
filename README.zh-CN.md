@@ -116,7 +116,7 @@ magpie 会按需安装 Bun、插件的运行时依赖和它的 pi 运行时。�
 
 ## 模型
 
-`models.json` 是可编辑的目录。条目可以是模型 ID 字符串，或带 `id`、`name`、`reasoning`、`thinkingLevelMap`、`input`、`contextWindow`、`maxTokens`、`cost` 的对象。价格是 USD / 百万 token，`input`、`output`、`cacheRead`、`cacheWrite` 分列。条目没写的字段按模型系列和版本取默认值：Claude 4.6 及以后为自适应思考、带 `max`（4.7 起还有 `xhigh`；Opus 和 Sonnet 5.5 及以后不能关闭思考）、支持图片、1M 上下文、128K 输出；更早的 Claude 为 200K 上下文；Nova 2 推理，Nova 1 不推理；其他系列只支持文本、不开推理、128K 上下文、8K 输出。价格默认为 0。
+`models.json` 是可编辑的目录。条目可以是模型 ID 字符串，或带 `id`、`name`、`reasoning`、`thinkingLevelMap`、`input`、`contextWindow`、`maxTokens`、`cost`、`hidden` 的对象。价格是 USD / 百万 token，`input`、`output`、`cacheRead`、`cacheWrite` 分列。条目没写的字段按模型系列和版本取默认值：Claude 4.6 及以后为自适应思考、带 `max`（4.7 起还有 `xhigh`；Opus 和 Sonnet 5.5 及以后不能关闭思考）、支持图片、1M 上下文、128K 输出；更早的 Claude 为 200K 上下文；Nova 2 推理，Nova 1 不推理；其他系列只支持文本、不开推理、128K 上下文、8K 输出。价格默认为 0。`hidden: true` 让模型不进入模型选择器，即使 provider 列出了它。目录隐藏了 provider 可能列出、但 Bedrock 不会运行的模型：需要 inference profile 的 Claude 基础 id（`anthropic.claude-opus-5-5`、`anthropic.claude-sonnet-5`、`anthropic.claude-haiku-4-5-20251001-v1:0`，对应的 `us.` id 可用），以及 AWS 已停用的模型（`us.anthropic.claude-3-haiku-20240307-v1:0`、`us.anthropic.claude-3-5-haiku-20241022-v1:0`、`us.amazon.nova-premier-v1:0`）。下表不列出它们。
 
 内置目录的名称、上限和价格取自 pi 自带的 Amazon Bedrock 目录（`us.` id 为美国跨区域价格）。可用性、上限和价格取决于你的 AWS 账号和 Portkey 路由，请按需调整目录。账号登录后，magpie 会通过 provider 的 `refreshModels` 刷新列表，请求的是**该账号的 provider 在 Portkey Model Catalog 里启用的模型**（Portkey 的 integrated 模型列表），而不是 Bedrock 自己的列表——后者只回答有 `bedrock:ListFoundationModels` 权限的 AWS 主体。provider 允许的模型按它的顺序成为模型选择器的内容，没法对话的模型（rerank、embedding、图像、视频和语音模型）不列出。目录条目保留自己的元数据，其它 id 用上面的默认值，`config.json` 里列出的模型无论 provider 是否列出都保留。目录里的 `name` 是 magpie 模型选择器显示的名字（如 `Claude Opus 5.5 (US)`，而不是原始 Bedrock id）；请求用的仍然是 id。
 
@@ -155,8 +155,6 @@ magpie 会按需安装 Bun、插件的运行时依赖和它的 pi 运行时。�
 | Claude Haiku 5.5 (US) | `us.anthropic.claude-haiku-5-5` | 1,000,000 | 128,000 |
 | Claude Sonnet 4.5 (US) | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | 200,000 | 64,000 |
 | Claude Opus 4.5 (Global) | `global.anthropic.claude-opus-4-5-20251101-v1:0` | 200,000 | 64,000 |
-| Claude 3.5 Haiku (US) | `us.anthropic.claude-3-5-haiku-20241022-v1:0` | 200,000 | 8,192 |
-| Nova Premier (US) | `us.amazon.nova-premier-v1:0` | 1,000,000 | 10,000 |
 | Nova Pro (US) | `us.amazon.nova-pro-v1:0` | 300,000 | 10,000 |
 | Nova Lite (US) | `us.amazon.nova-lite-v1:0` | 300,000 | 10,000 |
 | Nova Micro (US) | `us.amazon.nova-micro-v1:0` | 128,000 | 10,000 |
@@ -164,6 +162,7 @@ magpie 会按需安装 Bun、插件的运行时依赖和它的 pi 运行时。�
 | Llama 4 Maverick 17B Instruct (US) | `us.meta.llama4-maverick-17b-instruct-v1:0` | 1,000,000 | 8,192 |
 | Llama 4 Scout 17B Instruct (US) | `us.meta.llama4-scout-17b-instruct-v1:0` | 10,000,000 | 8,192 |
 | GPT-6.1 Terra (US) | `us.openai.gpt-6.1-terra` | 1,050,000 | 128,000 |
+| GPT-6.2 Sol (US) | `us.openai.gpt-6.2-sol` | 1,050,000 | 128,000 |
 | Palmyra X5 (US) | `us.writer.palmyra-x5-v1:0` | 1,040,000 | 8,192 |
 | Palmyra X4 (US) | `us.writer.palmyra-x4-v1:0` | 122,880 | 8,192 |
 

@@ -15,6 +15,8 @@ import { end, textEvents, usage, wireResponse, type WireEvent } from "./wire.ts"
 const MODELS = fileURLToPath(new URL("../models.json", import.meta.url));
 const root = dirname(MODELS);
 const noSettings = () => readConfig(join(tmpdir(), "portkey-no-such-config.json"), MODELS);
+// What the catalog offers: its entries less the hidden ones.
+const offered = (config: PortkeyConfig) => config.models.filter((m) => !m.hidden).length;
 
 export const model: Model<Api> = {
   id: "us.anthropic.claude-opus-4-8", name: "Test", provider: "portkey-bedrock", api: "portkey-bedrock-ai-sdk",
@@ -487,7 +489,7 @@ test("rejects secrets embedded in the config", () => {
   } finally { rmSync(temp, { recursive: true }); }  let registered: any;
   plugin({ registerProvider: (id: string, options: unknown) => { registered = { id, options }; } } as any);
   assert.equal(registered.id, "portkey-bedrock");
-  assert.equal(registered.options.models.length, noSettings().models.length);
+  assert.equal(registered.options.models.length, offered(noSettings()));
   // The catalog ends with the non-Anthropic extras; check a known entry's shape.
   const nova = registered.options.models.find((m: any) => m.id === "amazon.nova-pro-v1:0");
   assert.equal(nova.maxTokens, 10_000);
@@ -592,12 +594,12 @@ test("model discovery fails closed and keeps the catalog", async () => {
   const offline = await discoverGatewayModels(config, discoveryContext({ allowNetwork: false }) as any, async () => {
     throw new Error("must not be called");
   });
-  assert.equal(offline.length, config.models.length);
+  assert.equal(offline.length, offered(config));
 
   // A gateway without a model list is fine and says nothing.
   const quiet: string[] = [];
   const kept = await discoverGatewayModels(config, discoveryContext() as any, async () => new Response("no route", { status: 404 }), (m) => quiet.push(m));
-  assert.equal(kept.length, config.models.length);
+  assert.equal(kept.length, offered(config));
   assert.deepEqual(quiet, []);
 
   // Other failures surface so magpie logs them.
@@ -622,7 +624,7 @@ test("a refused model list keeps the catalog and says why", async () => {
   const refused = async (response: Response) => {
     const logged: string[] = [];
     const models = await discoverGatewayModels(config, discoveryContext() as any, async () => response, (m) => logged.push(m));
-    assert.equal(models.length, config.models.length);
+    assert.equal(models.length, offered(config));
     assert.equal(logged.length, 1);
     return logged[0];
   };
@@ -689,6 +691,7 @@ test("model entries are checked field by field", () => {
       [{ id, contextwindow: 1 }, /\(us\.anthropic\.claude-x\): unknown field contextwindow/],
       [{ id, name: 1 }, /name must be a string/],
       [{ id, reasoning: "yes" }, /reasoning must be true or false/],
+      [{ id, hidden: "yes" }, /hidden must be true or false/],
       [{ id, contextWindow: "1M" }, /contextWindow must be a whole number/],
       [{ id, maxTokens: 0 }, /maxTokens must be a whole number/],
       [{ id, input: "image" }, /input must be a list/],
@@ -1281,7 +1284,7 @@ test("B7: a budget refusal or an empty list keeps the catalog and says so", asyn
   const config = noSettings();
   const logged: string[] = [];
   const kept = await discoverGatewayModels(config, discoveryContext() as any, async () => new Response(JSON.stringify({ error: { message: "Budget exhausted" } }), { status: 412 }), (m) => logged.push(m));
-  assert.equal(kept.length, config.models.length);
+  assert.equal(kept.length, offered(config));
   assert.match(logged[0], /budget/i);
   assert.doesNotMatch(logged[0], /HTTP 200/);
 });
@@ -1446,6 +1449,36 @@ test("models from the config file are kept, whatever the provider lists", async 
     const merged = await discoverGatewayModels(config, discoveryContext() as any, async () => new Response(JSON.stringify({ data: [{ slug: "us.anthropic.claude-opus-5-5" }] }), { status: 200 }));
     assert.deepEqual(merged.map((m: any) => m.id), ["us.anthropic.claude-opus-5-5", "vendor.hidden-model-v1:0"]);
   } finally { rmSync(temp, { recursive: true }); }
+});
+
+test("a hidden model is never offered, even when the provider lists it", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "portkey-hidden-"));
+  try {
+    const path = join(temp, "config.json");
+    // The catalog hides a base id Bedrock runs only through an inference
+    // profile; the config file can hide one of its own too.
+    writeFileSync(path, JSON.stringify({ models: [{ id: "vendor.retired-v1:0", hidden: true }] }));
+    const config = readConfig(path, MODELS);
+    assert.ok(config.models.some((m) => m.id === "anthropic.claude-opus-5-5" && m.hidden));
+    const ids = toProviderModels(config.models, {}).map((m) => m.id);
+    assert.ok(!ids.includes("anthropic.claude-opus-5-5") && !ids.includes("vendor.retired-v1:0"));
+    const merged = await discoverGatewayModels(config, discoveryContext() as any, async () => new Response(JSON.stringify({
+      data: ["anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5", "vendor.retired-v1:0"].map((slug) => ({ slug })),
+    }), { status: 200 }));
+    assert.deepEqual(merged.map((m: any) => m.id), ["us.anthropic.claude-opus-5-5"]);
+  } finally { rmSync(temp, { recursive: true }); }
+});
+
+test("GPT models on Bedrock that refuse minimal effort are sent low instead", async () => {
+  const catalog = toProviderModels(noSettings().models, {});
+  for (const id of ["us.openai.gpt-6.1-terra", "us.openai.gpt-6.2-sol"]) {
+    const gpt = { ...model, ...catalog.find((m) => m.id === id)! } as Model<Api>;
+    const { body } = await sent(context.messages, gpt, { reasoning: "minimal" });
+    assert.deepEqual(body.additionalModelRequestFields.reasoning, { effort: "low" }, id);
+  }
+  // Sol cannot stop reasoning either: no level is low.
+  const sol = { ...model, ...catalog.find((m) => m.id === "us.openai.gpt-6.2-sol")! } as Model<Api>;
+  assert.deepEqual((await sent(context.messages, sol, { reasoning: undefined })).body.additionalModelRequestFields.reasoning, { effort: "low" });
 });
 
 test("#21: a Claude that thinks by budget fits the budget inside its output limit", async () => {

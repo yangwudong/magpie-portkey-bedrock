@@ -157,7 +157,7 @@ test("Magpie's actual Bun host: discovery, account keys, Anthropic SSE/JSON, thi
     assert.equal(init.result.plugins[0].error, undefined, init.result.plugins[0].error ?? stderr());
     assert.deepEqual(init.result.plugins[0].provides, ["portkey-bedrock"]);
     const { result: providers } = await rpc("providers");
-    assert.equal(providers[0].models.length, JSON.parse(readFileSync(join(root, "models.json"), "utf8")).length);
+    assert.equal(providers[0].models.length, JSON.parse(readFileSync(join(root, "models.json"), "utf8")).filter((m: any) => !m.hidden).length);
     assert.ok(providers[0].models.find((m: any) => m.id === model).variants.includes("max"));
     const first = await signInForm(undefined, `http://127.0.0.1:${port}/v1`, "@aws-test", "first-test-key", "Team A");
     assert.equal(first, "portkey-bedrock");

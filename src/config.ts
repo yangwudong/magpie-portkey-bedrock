@@ -39,6 +39,8 @@ export interface ModelConfig {
     cacheRead?: number;
     cacheWrite?: number;
   };
+  /** Never offered, even when the provider lists it: a model the gateway lists but Bedrock will not run. */
+  hidden?: boolean;
   /** Listed in the config file rather than the built-in catalog: kept whatever the gateway lists. */
   fromConfig?: boolean;
 }
@@ -139,7 +141,7 @@ function readModels(value: unknown, configPath: string): ModelConfig[] {
 // "off" may be mapped (to null, where a model cannot stop thinking).
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const COST_FIELDS = new Set(["input", "output", "cacheRead", "cacheWrite"]);
-const MODEL_FIELDS = new Set(["id", "name", "reasoning", "thinkingLevelMap", "input", "contextWindow", "maxTokens", "cost"]);
+const MODEL_FIELDS = new Set(["id", "name", "reasoning", "thinkingLevelMap", "input", "contextWindow", "maxTokens", "cost", "hidden"]);
 
 // Hand-written entries: a misspelt field or a wrong type would otherwise be
 // dropped silently or fail mid-request, so each is checked and named.
@@ -151,6 +153,7 @@ function checkModelFields(model: Record<string, unknown>, where: string): void {
   }
   if (model.name !== undefined && typeof model.name !== "string") fail("name must be a string");
   if (model.reasoning !== undefined && typeof model.reasoning !== "boolean") fail("reasoning must be true or false");
+  if (model.hidden !== undefined && typeof model.hidden !== "boolean") fail("hidden must be true or false");
   if (model.contextWindow !== undefined && !positive(model.contextWindow)) fail("contextWindow must be a whole number of tokens over 0");
   if (model.maxTokens !== undefined && !positive(model.maxTokens)) fail("maxTokens must be a whole number of tokens over 0");
   if (model.input !== undefined) {
